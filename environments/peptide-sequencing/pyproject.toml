@@ -1,0 +1,22 @@
+[project]
+name = "peptide-sequencing"
+version = "0.1.0"
+description = "peptide-sequencing: read the sequence of a synthetic peptide from one tandem mass spectrum (Verifiers v1 taskset on ProteomeTools, CC0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["peptide_sequencing"]
+
+[tool.verifiers.eval]
+num_examples = 1000
+rollouts_per_example = 5

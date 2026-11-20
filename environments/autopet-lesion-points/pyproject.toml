@@ -1,0 +1,22 @@
+[project]
+name = "autopet-lesion-points"
+version = "0.1.0"
+description = "autopet-lesion-points: mark every malignant FDG-avid lesion on a whole-body PET maximum-intensity projection (Verifiers v1 taskset on TCIA FDG-PET-CT-Lesions, CC BY 4.0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["autopet_lesion_points"]
+
+[tool.verifiers.eval]
+num_examples = 30
+rollouts_per_example = 5

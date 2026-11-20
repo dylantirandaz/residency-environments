@@ -1,0 +1,22 @@
+[project]
+name = "patchseq-spike-times"
+version = "0.1.0"
+description = "patchseq-spike-times: a binary-verifiable spike-timing benchmark and RL environment (Verifiers v1 taskset) built on DANDI 000008 (CC BY 4.0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["patchseq_spike_times"]
+
+[tool.verifiers.eval]
+num_examples = 1267
+rollouts_per_example = 5

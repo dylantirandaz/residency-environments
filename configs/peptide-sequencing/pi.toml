@@ -1,0 +1,40 @@
+# Pi, an open coding harness, runs any model, so all models get the same tools and instructions. To compare models, run
+# each here at `high` reasoning effort on the first 1,000 test tasks of the `tasks` config, five attempts each:
+#   uv run eval @ configs/peptide-sequencing/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high \
+#     -n 1000 -r 5
+# Add --env.taskset.config hard for the hard config. Until the dataset is on the Hub, add
+# --env.taskset.dataset <local build directory>.
+# The task has no image (the spectrum is a 4 kB text file), so the image relay of midog-mitosis is not needed: it exists
+# because Pi resends every image the agent opens and the provider caps the images in a request.
+# Qwen models take no reasoning effort. The runtime egress policy is the same as in claude_code.toml.
+# The longer rollout timeout allows long reasoning/tool trajectories under the same 150-turn limit.
+num_rollouts = 3
+max_concurrent = 8
+push = false
+
+[sampling]
+max_tokens = 64000
+
+[env.taskset]
+id = "peptide-sequencing"
+
+[env.agent]
+max_turns = 150
+
+[env.agent.harness]
+id = "pi"
+version = "0.84.1"
+
+# In midog-mitosis an agent that read many large image crops froze the default 2 GB sandbox, which Prime then terminated
+# without a reason; 8 GB leaves room for a long session that loads and searches the spectrum in Python. One CPU, as before.
+[env.agent.runtime]
+type = "prime"
+memory = 8.0
+
+[env.agent.timeout]
+rollout = 14400
+
+# Rerun an attempt in a fresh sandbox when a provider call, the sandbox or the harness fails (never on reward).
+[env.agent.retries]
+max_retries = 2
+include = ["ProviderError", "SandboxError", "HarnessError"]

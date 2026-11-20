@@ -1,0 +1,43 @@
+# Pi, an open coding harness, runs any model, so all models get the same tools and instructions. To compare models, run
+# each here at `high` reasoning effort on the 1,267 test tasks, five attempts each:
+#   uv run eval @ configs/patchseq-spike-times/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high \
+#     -n 1267 -r 5
+# Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>.
+# Unlike midog-mitosis, this config sends requests straight to the provider, without the image relay. The relay exists
+# because Pi resends every image the agent has opened on every turn and the provider rejects requests with more than
+# about 24 MB of images. Task images here are grayscale JPEGs of 66 KB at most, so the cap takes about 360 of them; only
+# an agent that opens hundreds of its own large crops or plots could reach it. If a run does, start
+# scripts/midog-mitosis/jpeg_proxy.py and add --client.base-url http://127.0.0.1:8899/api/v1. An attempt that hits the
+# cap counts as failed (scripts/patchseq-spike-times/report.py).
+# Qwen models take no reasoning effort. The runtime egress policy is the same as in claude_code.toml.
+# The longer rollout timeout allows long reasoning/tool trajectories under the same 150-turn limit.
+num_rollouts = 3
+max_concurrent = 8
+push = false
+
+[sampling]
+max_tokens = 64000
+
+[env.taskset]
+id = "patchseq-spike-times"
+
+[env.agent]
+max_turns = 150
+
+[env.agent.harness]
+id = "pi"
+version = "0.84.1"
+
+# Pi keeps every image the agent reads in its context. In midog-mitosis an agent that read many large crops froze the
+# default 2 GB sandbox, which Prime then terminated without a reason; 8 GB leaves room. One CPU, as before.
+[env.agent.runtime]
+type = "prime"
+memory = 8.0
+
+[env.agent.timeout]
+rollout = 14400
+
+# Rerun an attempt in a fresh sandbox when a provider call, the sandbox or the harness fails (never on reward).
+[env.agent.retries]
+max_retries = 2
+include = ["ProviderError", "SandboxError", "HarnessError"]
