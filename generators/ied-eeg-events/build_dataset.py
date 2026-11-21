@@ -126,11 +126,13 @@ CANDIDATE_GAP_S = 0.1
 CORR_FLOOR = 0.5
 MIN_AMPLITUDE_UV = 40.0
 
-# Scoring, as in the environment: one-to-one matching within 0.2 s; ``tasks`` passes at F1 >= 0.8, ``strict`` on an
-# exact match. The key times have 2 ms resolution, so 1e-6 s absorbs float rounding only.
+# Scoring, as in the environment: one-to-one matching within 0.2 s; ``tasks`` passes at F1 >= 0.8, ``strict`` when
+# every mark is paired and at most max(1, k // 4) listed times are unpaired (k marks; the key misses about 0.2 to 0.35
+# real discharges per window, see scoring.py). The key times have 2 ms resolution, so 1e-6 s absorbs float rounding.
 TOLERANCE_S = 0.2
 ROUNDING_S = 1e-6
 F1_PASS = 0.8
+STRICT_MARKS_PER_EXTRA = 4
 RULES_SCORED = ("tasks", "strict")
 
 # Blind policies (``blind_lists``) and cheap detectors (``detector_score``).
@@ -630,7 +632,8 @@ def f1_of(predicted, key) -> float:
 def passes(predicted, key, rule: str) -> bool:
     if rule == "tasks":
         return f1_of(predicted, key) >= F1_PASS
-    return len(predicted) == len(key) == matches(predicted, key)
+    pairs = matches(predicted, key)
+    return pairs == len(key) and len(predicted) - pairs <= max(1, len(key) // STRICT_MARKS_PER_EXTRA)
 
 
 def spaced(n: int, phase: float = 0.5) -> list[float]:
@@ -818,18 +821,19 @@ def select(work: Path, patients: list[dict], workers: int) -> dict:
     for pid in sorted(placements):
         capped += cap([w for w in placed if w["patient"] == pid], pid)
 
-    blind_hits = {name: {"pass1": 0, "pass5": 0} for name in BLIND}
+    blind_hits = {rule: {name: {"pass1": 0, "pass5": 0} for name in BLIND} for rule in RULES_SCORED}
     kept = []
     for w in capped:
         others = [o for o in capped if o["patient"] != w["patient"]]
         guesses = blind_lists(w, [len(o["marks"]) for o in others], [t for o in others for t in o["marks"]])
-        w["blind"] = {}
-        for name, lists in guesses.items():
-            hits = [passes(g, w["marks"], "tasks") for g in lists]
-            w["blind"][name] = hits
-            blind_hits[name]["pass1"] += hits[0]
-            blind_hits[name]["pass5"] += any(hits)
-        if not any(any(h) for h in w["blind"].values()):
+        guessed = False
+        for rule in RULES_SCORED:
+            for name, lists in guesses.items():
+                hits = [passes(g, w["marks"], rule) for g in lists]
+                blind_hits[rule][name]["pass1"] += hits[0]
+                blind_hits[rule][name]["pass5"] += any(hits)
+                guessed = guessed or any(hits)
+        if not guessed:
             kept.append(w)
 
     windows_per_patient = Counter(w["patient"] for w in kept)
@@ -1028,7 +1032,12 @@ def settings() -> dict:
             "corr_floor": CORR_FLOOR,
             "min_amplitude_uv": MIN_AMPLITUDE_UV,
         },
-        "scoring": {"tolerance_s": TOLERANCE_S, "rounding_s": ROUNDING_S, "f1_pass": F1_PASS},
+        "scoring": {
+            "tolerance_s": TOLERANCE_S,
+            "rounding_s": ROUNDING_S,
+            "f1_pass": F1_PASS,
+            "strict_marks_per_extra": STRICT_MARKS_PER_EXTRA,
+        },
         "blind": {
             "policies": list(BLIND),
             "quantiles": list(QUANTILES),
@@ -1134,7 +1143,8 @@ Each row is one 60 s window of clinical scalp EEG from a patient evaluated for e
 every interictal epileptiform discharge (IED) in the window. The key is the set of IEDs that the source's experts
 marked. It is what the `ied-eeg-events` [Verifiers](https://github.com/PrimeIntellect-ai/verifiers) environment
 serves, under two pass rules over the same rows: `tasks` passes when the listed times and the key pair one-to-one
-within 0.2 s with F1 >= 0.8, and `strict` passes only on an exact one-to-one match with no miss and no extra.
+within 0.2 s with F1 >= 0.8, and `strict` passes when every mark is paired and at most max(1, floor(k / 4)) listed
+times are left unpaired, for k marks in the window (1 for k up to 7, 2 for 8 to 11, 3 for 12 to 15).
 
 $tasks tasks from $patients patients: $split_line.
 
@@ -1154,7 +1164,7 @@ directory and each patient's MAT file with HTTP range requests, and checks each 
 the list of entries is pinned by SHA-256 (`$entry_sha`).
 
 **Changes made:** the samples were converted from volts to microvolts, rounded to the nearest integer and stored as
-int16 (the rounding error is at most 0.5 uV; the largest absolute value in the staged records is $max_uv uV). Each
+int16 (the rounding error is at most 0.5 uV; the largest absolute value in the 84 source records is $max_uv uV). Each
 task holds one 60 s slice of the 29 channels, unfiltered beyond the authors' preprocessing. The overview plot shows
 the 19 bipolar channels high-passed at 1 Hz. Times are in seconds from the window start. Each `eeg.npy` is
 $npy_bytes bytes: 60 s of 29 channels at 500 Hz in int16 cannot be smaller, so it exceeds the 1 MB that the build
@@ -1212,7 +1222,7 @@ Each patient keeps at most $cap windows (a seeded sample when more are placed).
 
 ## Guessable windows are dropped
 
-A window is dropped if a blind policy passes it under the `tasks` rule at pass@1 or with any of five guesses. Each
+A window is dropped if a blind policy passes it under either rule at pass@1 or with any of five guesses. Each
 policy learns only from other patients' windows: even spacing at the 50th, 30th, 70th, 10th and 90th percentile mark
 count; told the true count, even spacing at five phases; told the true count, five seeded uniform lists; the most
 frequent mark positions (0.4 s bins) at the five percentile counts; told the true count, the most frequent positions
@@ -1263,7 +1273,8 @@ row = tasks[0]  # row["task_file"] (eeg.npy bytes), row["channels_txt"], row["ov
 
 ## Baselines
 
-No model has been run on these tasks. Rates below are from fixed policies and scripts.
+No full model evaluation has been run on these tasks; three pilot runs covered 12 test tasks (see the environment
+README). Rates below are from fixed policies and scripts.
 
 $baselines
 
@@ -1271,7 +1282,10 @@ $baselines
 
 - Agreement between experts on IEDs is modest. The key is one adjudicated reading; the consistency check removes the
   windows where an unmarked look-alike scores above a marked discharge, but it cannot find every missing or doubtful
-  mark. The `strict` rule asks for the exact set and may be near the ceiling of a single human reader.
+  mark. A blinded audit of 12 windows by three reviewers confirmed 2 unmarked discharges against 29 marks, and
+  about 0.2 to 0.35 real discharges per window are likely unmarked; that is why `strict` allows max(1, floor(k / 4))
+  unpaired times instead of an exact list. Under an exact match a reader who listed every mark plus the two confirmed
+  discharges would fail 2 of those 12 windows; under `strict` that reader passes all 12.
 - The check uses a template from the window's own marks, so windows with discharges of several shapes or fields are
   more often dropped, and the kept windows lean toward stereotyped foci.
 - Several windows come from one patient ($tasks tasks from $patients patients), so report intervals clustered by
@@ -1280,11 +1294,14 @@ $baselines
   `DA00100W/1250`, `DA00103N/0836` and `DA00103A/0397`), and gives periodic runs faster than 1 Hz only a '!start'
   and '!end'. Where annotators did mark complexes 0.42 s apart or closer, rule 4 dropped the window. The prompt says
   so: a brief burst usually carries one mark and no two marks are closer than 0.42 s. Some kept windows have marks
-  0.43 to 0.56 s apart, so a burst marked complex by complex is not ruled out.
+  0.43 to 0.56 s apart, so a burst marked complex by complex is not ruled out. Which complex carries the mark is not
+  fixed: an automatic measure over all marks puts it on the first complex in about half and on the largest in about
+  half of the single-mark bursts, so the prompt names no convention.
 - Mark positions are close to uniform over the window but not exactly: the first 6 s hold about 16% of the marks.
-  Blind policies built on the most frequent positions pass no window.
+  Blind policies built on the most frequent positions pass no test task and no window of another patient; the
+  in-sample train position prior passes one train window.
 - Which polygraphic row is ECG and which EMG is unknown.
-- No model has been run on these tasks.
+- No full model evaluation has been run; three pilot runs covered 12 test tasks.
 
 Built by `generators/ied-eeg-events/build_dataset.py` (seed `$seed`). `build_report.json` records the settings, the
 funnel, every patient's placed windows, the split of every patient, the tuned detector thresholds and the source pins.
@@ -1295,7 +1312,7 @@ COLUMN_DOCS = [
     ("`source_id`", "`<patient>/<window start in s, 4 digits>`"),
     ("`group_id`, `case_id`", "the patient (no patient is in two splits; cluster intervals by `case_id`)"),
     ("`rank`", "position in the split's seeded order"),
-    ("`question`", "the exact prompt text"),
+    ("`question`", "the prompt text; the environment appends the chosen rule's pass rule and a workspace note"),
     ("`answer`", "the content of the expected `Answer:` line: the key times in s, 3 decimals"),
     ("`task_file`, `task_file_name`", "the `eeg.npy` bytes (int16 uV, shape (29, 30000)) and its name"),
     ("`channels_txt`", "the text of `channels.txt`, one channel name per line in row order"),
@@ -1407,11 +1424,11 @@ def dataset_card(report: dict, baselines: dict | None, out: Path) -> str:
             for s in SPLITS
         ],
     )
-    blind = report["blind_hits"]
-    blind_line = (
-        "Passes among the capped windows (pass@1 / any of five): "
-        + "; ".join(f"{name.replace('_', ' ')} {v['pass1']} / {v['pass5']}" for name, v in blind.items())
+    blind_line = " ".join(
+        f"Passes among the capped windows under `{rule}` (pass@1 / any of five): "
+        + "; ".join(f"{name.replace('_', ' ')} {v['pass1']} / {v['pass5']}" for name, v in hits.items())
         + "."
+        for rule, hits in report["blind_hits"].items()
     )
     provenance = report["provenance"]
     totals = {k: sum(v[k] for v in splits.values()) for k in ("tasks", "patients")}

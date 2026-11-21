@@ -46,7 +46,7 @@ from collections import defaultdict
 from pathlib import Path
 
 IMAGE_CAP = "Downloaded image content cannot exceed"
-OTHER = {"tasks": ("strict", "events/exact"), "strict": ("tasks", "events/f1_pass")}
+OTHER = {"tasks": ("strict", "events/strict_pass"), "strict": ("tasks", "events/f1_pass")}
 """For a run under one rule: the other rule and the metric that records a pass under it."""
 
 

@@ -20,8 +20,9 @@ Every row of every split is then checked: ids, provenance, the key, the answer, 
 bytes, the channel list, a plain grayscale PNG of the expected size), every rule, the flags, the patient-disjoint split
 and the order. The set of tasks must be exactly the windows the rules allow, so none is missing. The environment's
 scorer (``environments/ied-eeg-events/ied_eeg_events/scoring.py``, ``score_events(reply, key_s, rule)``) must accept
-every expected answer under both rules and judge near misses as the rules say; until the environment exists the
-validator's own reference scorer stands in, and the output says so.
+every expected answer under both rules and judge near misses as the rules say (``tasks``: F1 >= 0.8; ``strict``:
+every mark paired and at most max(1, k // 4) unpaired times for k marks); until the environment exists the validator's
+own reference scorer stands in, and the output says so. ``--scoring FILE`` checks another scorer file instead.
 
     uv run generators/ied-eeg-events/validate_dataset.py --work-dir ~/ied-eeg-events
 
@@ -68,6 +69,7 @@ MIN_UV = 40.0
 FLOOR = 0.5
 TOL = 0.2 + 1e-6
 F1_PASS = 0.8
+MARKS_PER_EXTRA = 4  # strict: every mark paired, at most max(1, k // 4) unpaired listed times
 QUANTILES = (50, 30, 70, 10, 90)
 PHASES = (0.1, 0.3, 0.5, 0.7, 0.9)
 DETECTORS = ("amplitude", "line_length", "spike_detector")
@@ -127,7 +129,7 @@ def pairs_matched(guess, key) -> int:
 def ok(guess, key, rule: str) -> bool:
     m = pairs_matched(guess, key)
     if rule == "strict":
-        return m == len(key) == len(guess)
+        return m == len(key) and len(guess) - m <= max(1, len(key) // MARKS_PER_EXTRA)
     return 2 * m / (len(guess) + len(key)) >= F1_PASS
 
 
@@ -144,8 +146,10 @@ class ReferenceScorer:
         return self.Evaluation(float(times is not None and ok(times, key_s, rule)))
 
 
-def load_scoring():
+def load_scoring(override: str | None = None):
     path = Path(__file__).resolve().parents[2] / "environments/ied-eeg-events/ied_eeg_events/scoring.py"
+    if override:
+        path = Path(override).expanduser()
     if not path.exists():
         print(f"note: {path} does not exist yet; the reference scorer stands in", flush=True)
         return ReferenceScorer()
@@ -324,7 +328,11 @@ def blind(w: dict, others: list[dict]) -> dict[str, list[bool]]:
         "position_prior": [common_positions(positions, c) for c in qcounts],
         "position_prior_true_count": [[round(t + d, 3) for t in prior] for d in (0.0, -0.4, -0.2, 0.2, 0.4)],
     }
-    return {name: [ok(g, w["key"], "tasks") for g in lists] for name, lists in guesses.items()}
+    return {
+        f"{name}/{rule}": [ok(g, w["key"], rule) for g in lists]
+        for name, lists in guesses.items()
+        for rule in ("tasks", "strict")
+    }
 
 
 def saliency(x: np.ndarray, detector: str) -> np.ndarray:
@@ -589,11 +597,19 @@ def check_row(row: dict, w: dict | None, meta: dict | None, scoring, problems: P
     for rule in ("tasks", "strict"):
         gold = scoring.score_events(f"Answer: {row['answer']}", key, rule).reward
         problems.check(gold == 1.0, tid, f"the scorer rejects the gold answer under {rule}")
+        free = [round(0.7 + 0.5 * i, 3) for i in range(110)]
+        free = [t for t in free if all(abs(t - k) > 0.45 for k in key)]
+        allowed = max(1, len(key) // MARKS_PER_EXTRA)
         near = {
             "all times +0.19 s": [round(t + 0.19, 3) for t in key],
             "all times +0.21 s": [round(t + 0.21, 3) for t in key],
             "one time dropped": key[1:],
             "one extra time": sorted([*key, round((key[0] + key[1]) / 2, 3) if key[1] - key[0] > 0.45 else 59.9]),
+            "two extra times": sorted([*key, *free[:2]]),
+            "the allowed extras": sorted([*key, *free[:allowed]]),
+            "one more than the allowed extras": sorted([*key, *free[: allowed + 1]]),
+            "one time dropped, one extra": sorted([*key[1:], free[0]]),
+            "a mark listed twice": sorted([*key, key[0]]),
         }
         for what, guess in near.items():
             got = scoring.score_events("Answer: " + json.dumps(guess), key, rule).reward
@@ -609,11 +625,12 @@ def main() -> int:
     )
     parser.add_argument("--rebuild", help="A second build to compare key columns and task-file hashes with.")
     parser.add_argument("--show", type=int, default=50, help="Problems printed (default 50).")
+    parser.add_argument("--scoring", help="Scorer file to check instead of the environment's scoring.py.")
     args = parser.parse_args()
     work = Path(args.work_dir).expanduser()
     root = Path(args.dataset).expanduser() if args.dataset else work / "dataset"
     problems = Problems()
-    scoring = load_scoring()
+    scoring = load_scoring(args.scoring)
     entries, metas = read_stage(work, problems)
     report = json.loads((root / "build_report.json").read_text())
     for name in ("README.md", "build_report.json"):

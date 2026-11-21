@@ -11,10 +11,12 @@
 
     uv run generators/ied-eeg-events/mutation_test.py --work-dir ~/ied-eeg-events
 
-A validator that passes everything proves nothing, so this plants seventeen faults in ``<work-dir>/mutant`` (a copy of
-the built dataset whose test split is altered), runs ``validate_dataset.py`` on it without the spot check, and exits
-non-zero unless the validator reports each fault. Every fault sits on its own task and must be reported with that
-task's id (or source id), so one fault cannot be credited for another.
+A validator that passes everything proves nothing, so this plants eighteen faults: seventeen in ``<work-dir>/mutant``
+(a copy of the built dataset whose test split is altered) and one in a copy of the environment's scorer whose ``strict``
+rule is put back to an exact match (no unpaired time allowed). It runs ``validate_dataset.py`` on the mutant dataset
+with the mutant scorer, without the spot check, and exits non-zero unless the validator reports each fault. Every
+dataset fault sits on its own task and must be reported with that task's id (or source id), so one fault cannot be
+credited for another; the scorer fault must be reported as a misjudged extra time under ``strict``.
 """
 
 from __future__ import annotations
@@ -32,6 +34,21 @@ from pathlib import Path
 import numpy as np
 from datasets import Dataset
 from PIL import Image, ImageDraw, PngImagePlugin
+
+SCORING = Path(__file__).resolve().parents[2] / "environments/ied-eeg-events/ied_eeg_events/scoring.py"
+STRICT_RULE = "return pairs == n_key and n_predicted - pairs <= strict_allowance(n_key)"
+
+
+def exact_match_scorer(path: Path) -> tuple[str, str]:
+    """Write a copy of the environment's scorer whose ``strict`` rule is an exact match again."""
+    source = SCORING.read_text()
+    if source.count(STRICT_RULE) != 1:
+        raise SystemExit(f"the strict rule in {SCORING} is not the expected line; update mutation_test.py")
+    path.write_text(source.replace(STRICT_RULE, "return pairs == n_key == n_predicted"))
+    return (
+        "scorer: strict put back to an exact match",
+        r"[0-9a-f]{12}: the scorer misjudges 'one extra time' under strict",
+    )
 
 
 def plant(rows: list[dict]) -> list[tuple[str, str]]:
@@ -158,12 +175,15 @@ def main() -> int:
     target = Dataset.from_parquet(sorted(str(f) for f in (source / "tasks").glob(f"{args.split}-*.parquet")))
     rows = target.to_list()
     faults = plant(rows)
+    scorer = mutant / "scoring_exact_strict.py"
+    faults.append(exact_match_scorer(scorer))
     Dataset.from_list(rows, features=target.features).to_parquet(
         mutant / "tasks" / f"{args.split}-00000-of-00001.parquet"
     )
 
     validator = Path(__file__).with_name("validate_dataset.py")
     command = ["uv", "run", "--quiet", str(validator), "--work-dir", str(work), "--dataset", str(mutant)]
+    command += ["--scoring", str(scorer)]
     run = subprocess.run([*command, "--spot-check", "0", "--show", "100000"], capture_output=True, text=True)
     shutil.rmtree(mutant, ignore_errors=True)
     if "problems=" not in run.stdout:

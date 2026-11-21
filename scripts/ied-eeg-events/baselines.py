@@ -10,7 +10,8 @@
 # ///
 """Recompute every baseline of the ``ied-eeg-events`` README and dataset card from a built dataset.
 
-Blind policies, which never read the EEG, judged under both rules (``tasks``: F1 >= 0.8 at 0.2 s; ``strict``: exact):
+Blind policies, which never read the EEG, judged under both rules (``tasks``: F1 >= 0.8 at 0.2 s; ``strict``: every
+mark paired within 0.2 s and at most max(1, k // 4) unpaired times for k marks):
 
 - even spacing at the train split's 50/30/70/10/90th percentile count (pass@1 is the median count);
 - told the true count, even spacing at five phases;
@@ -109,7 +110,9 @@ def summarise(rows: list[dict], per_task: dict[str, float]) -> dict:
         for r in members:
             values[r["case_id"]].append(per_task[r["task_id"]])
         mean, low, high = interval(values)
-        out[scope] = {"rate": round(mean, 4), "ci95": [round(low, 4), round(high, 4)], "n": len(members)}
+        # Six decimals, so the one-decimal percentages printed from these rates are not rounded twice
+        # (90 of 213 is 0.422535; rounding to 0.4225 first would print 42.2% instead of 42.3%).
+        out[scope] = {"rate": round(mean, 6), "ci95": [round(low, 6), round(high, 6)], "n": len(members)}
     return out
 
 
@@ -258,8 +261,11 @@ def markdown(out: dict) -> str:
         f"{d} {v['test']['rate']:.2f} (test) / {v['all']['rate']:.2f} (all)"
         for d, v in out["detector_mean_f1_tasks_threshold"].items()
     )
-    guess = "; ".join(
-        f"{name.replace('_', ' ')} {v['pass1']} / {v['pass5']}" for name, v in out["build_guess_filter"].items()
+    guess = " ".join(
+        f"`{rule}`: "
+        + "; ".join(f"{name.replace('_', ' ')} {v['pass1']} / {v['pass5']}" for name, v in hits.items())
+        + "."
+        for rule, hits in out["build_guess_filter"].items()
     )
     return "\n".join(
         [
@@ -271,8 +277,8 @@ def markdown(out: dict) -> str:
             "",
             f"Mean F1 of the tuned detectors (threshold tuned for `tasks`): {f1}.",
             "",
-            f"The build's guess filter on the {out['capped_pool']} capped windows (passes at pass@1 / any of five, "
-            f"`tasks` rule): {guess}.",
+            f"The build's guess filter on the {out['capped_pool']} capped windows (passes at pass@1 / any of five): "
+            f"{guess}",
             "",
             out["pilot"],
         ]

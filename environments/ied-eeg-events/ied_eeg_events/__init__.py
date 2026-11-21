@@ -5,8 +5,8 @@ windows of 60 s of clinical scalp EEG from 40 patients evaluated for epilepsy, e
 ``eeg.npy`` (29 channels at 500 Hz) with ``channels.txt`` and a bipolar plot ``overview.png``. One judge-free task: list
 the time of every interictal epileptiform discharge. The key is the source's expert marks, reassessed by two
 readers with a third deciding disagreements. The answer is free response and the reward is binary under one of two rules over the same rows: ``tasks``
-(the times pair one-to-one with the key within 0.2 s at F1 >= 0.8) or ``strict`` (exact one-to-one match). Splits are
-by patient; the benchmark is the 39 test tasks.
+(the times pair one-to-one with the key within 0.2 s at F1 >= 0.8) or ``strict`` (every mark paired, at most
+max(1, k // 4) unpaired times for k marks). Splits are by patient; the benchmark is the 39 test tasks.
 
 The taskset carries no tools: a coding harness plays it in a network-free sandbox that holds the three files, with
 Pillow and NumPy installed. ``eval ied-eeg-events`` uses the built-in ``bash`` harness unless told otherwise.

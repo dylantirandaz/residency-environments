@@ -8,7 +8,8 @@ the files, the exact question and the expected answer, so this module plans noth
 
 The answer space is open (a list of times) and the reward is binary. The dataset has one set of rows (its ``tasks``
 config) and the taskset two pass rules over it: ``tasks`` passes when the listed times and the key pair one-to-one
-within 0.2 s with F1 >= 0.8, and ``strict`` only on an exact one-to-one match (see ``scoring.py``).
+within 0.2 s with F1 >= 0.8, and ``strict`` when every mark is paired and at most max(1, k // 4) listed times are left
+unpaired for k marks (see ``scoring.py``). The prompt states the rule of the configured config.
 """
 
 from __future__ import annotations
@@ -42,6 +43,21 @@ WORKSPACE_NOTE = (
     "installed. The sandbox has no network."
 )
 """Added to every prompt: what the sandbox holds, nothing about how to use it."""
+RULE_NOTES: dict[Rule, str] = {
+    "tasks": (
+        "A listed time matches a marked discharge when it lies within 0.2 s of it, and each time and each discharge "
+        "can be matched only once. The answer passes when the F1 score of the matches is at least 0.8, where F1 is "
+        "twice the number of matches divided by the number of listed times plus the number of marked discharges."
+    ),
+    "strict": (
+        "A listed time matches a marked discharge when it lies within 0.2 s of it, and each time and each discharge "
+        "can be matched only once. The answer passes when every marked discharge is matched and at most one listed "
+        "time is left unmatched, or at most a quarter of the number of marked discharges (rounded down) when that is "
+        "more than one."
+    ),
+}
+"""Added to every prompt after the question: the pass rule of the configured rule, as ``scoring.py`` applies it, so the
+instructions and the reward agree. The dataset's ``question`` is the same for both rules."""
 TIMEOUT = vf.TaskTimeout(setup=15 * 60, agent=2 * 60 * 60)
 """Applies only where the agent sets no timeout of its own (by default it sets none and waits forever): a hung setup or
 agent then ends as an errored rollout instead of stalling the run."""
@@ -59,7 +75,8 @@ class IedData(vf.TaskData):
     group_id: str
     """The patient; no patient is in two splits."""
     rule: Rule
-    """The pass rule this task is scored by: ``tasks`` (F1 >= 0.8) or ``strict`` (exact match)."""
+    """The pass rule this task is scored by: ``tasks`` (F1 >= 0.8) or ``strict`` (every mark paired, at most
+    max(1, k // 4) unpaired times)."""
     answer: str
     """The content of the expected ``Answer:`` line, as stored in the dataset."""
     task_file_name: str
@@ -135,19 +152,22 @@ class IedTask(vf.Task[IedData]):
     @vf.reward(weight=1.0)
     async def answer_reward(self, trace: vf.Trace) -> float:
         """1 if the listed times pass the task's rule against the key marks (pairs within 0.2 s; ``tasks``: F1 >= 0.8,
-        ``strict``: none missing and none extra), else 0."""
+        ``strict``: none missing and at most max(1, k // 4) unpaired times for k marks), else 0."""
         return self.evaluate(final_reply(trace)).reward
 
     @vf.metric
     async def event_metrics(self, trace: vf.Trace) -> dict[str, float]:
-        """How close the answer was: whether the reply parsed, times listed, marks in the key, the F1, precision and
-        recall of a one-to-one pairing within 0.2 s, and whether it passes each rule (``f1_pass``, ``exact``)."""
+        """How close the answer was: whether the reply parsed, times listed, marks in the key, listed times left
+        unpaired, the F1, precision and recall of a one-to-one pairing within 0.2 s, whether it passes each rule
+        (``f1_pass`` for ``tasks``, ``strict_pass`` for ``strict``) and whether it is an exact match (``exact``)."""
         return {f"events/{key}": value for key, value in self.evaluate(final_reply(trace)).metrics.items()}
 
     async def validate(self, runtime: vf.Runtime) -> bool:
-        """The stored answer, phrased as a reply, earns full marks; the prompt is text only; setup staged the files."""
+        """The stored answer, phrased as a reply, earns full marks; the prompt is text only and states the task's pass
+        rule; setup staged the files."""
         parts = self.data.prompt[0].content
-        text_only = len(parts) == 2 and all(isinstance(p, vf.TextContentPart) for p in parts)
+        text_only = len(parts) == 3 and all(isinstance(p, vf.TextContentPart) for p in parts)
+        text_only = text_only and parts[1].text == RULE_NOTES[self.data.rule] and parts[2].text == WORKSPACE_NOTE
         staged = [await runtime.read(name) == content for name, content in self.files().items()]
         return self.evaluate(self.gold_reply()).reward == 1.0 and text_only and all(staged)
 
@@ -158,8 +178,8 @@ class IedConfig(vf.TasksetConfig):
     revision: str | None = DATASET_REVISION
     """Dataset git revision (branch, tag, or commit); defaults to ``DATASET_REVISION``."""
     config: Rule = "tasks"
-    """The pass rule over the same rows: ``tasks`` (F1 >= 0.8 within 0.2 s) is the benchmark; ``strict`` asks for the
-    exact set of marks."""
+    """The pass rule over the same rows: ``tasks`` (F1 >= 0.8 within 0.2 s) is the benchmark; ``strict`` asks for every
+    mark with at most max(1, k // 4) unpaired times for k marks. The prompt states the chosen rule."""
     split: Literal["train", "validation", "test"] = "test"
     """Split by patient: no patient is in two splits. ``test`` is the benchmark."""
 
@@ -179,7 +199,11 @@ class IedTaskset(vf.Taskset[IedTask, IedConfig]):
         dataset = dataset.sort("rank")
         for idx, row in enumerate(dataset.to_list()):
             message = vf.UserMessage(
-                content=[vf.TextContentPart(text=row["question"]), vf.TextContentPart(text=WORKSPACE_NOTE)]
+                content=[
+                    vf.TextContentPart(text=row["question"]),
+                    vf.TextContentPart(text=RULE_NOTES[config.config]),
+                    vf.TextContentPart(text=WORKSPACE_NOTE),
+                ]
             )
             data = IedData(
                 idx=idx,
