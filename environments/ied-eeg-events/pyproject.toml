@@ -1,0 +1,22 @@
+[project]
+name = "ied-eeg-events"
+version = "0.1.0"
+description = "ied-eeg-events: a binary-verifiable EEG reading benchmark and RL environment (Verifiers v1 taskset) built on vEpiSet (CC BY 4.0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ied_eeg_events"]
+
+[tool.verifiers.eval]
+num_examples = 39
+rollouts_per_example = 5
