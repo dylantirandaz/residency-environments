@@ -1,0 +1,22 @@
+[project]
+name = "aariz-cephalometry"
+version = "0.1.0"
+description = "aariz-cephalometry: mark the 29 Aariz landmarks on a lateral cephalometric radiograph (Verifiers v1 taskset on Aariz, CC BY 4.0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["aariz_cephalometry"]
+
+[tool.verifiers.eval]
+num_examples = 121
+rollouts_per_example = 5
