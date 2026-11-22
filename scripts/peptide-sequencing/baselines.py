@@ -15,11 +15,14 @@ environment's scorer:
 - precursor-mass lookup: the five train sequences closest in mass to the precursor, within 20 ppm;
 - composition told: the residues are known and only the order is guessed, as the expected pass rate of uniform random
   orderings (1/N and 5/N of the N distinct orderings), and as the four sorted orderings the build's filter tries;
-- the cheap de novo program of the generator (``generators/peptide-sequencing/denovo.py``), top-1 and top-5, which
-  agrees with the ``dp_rank`` column except on the few tasks where rounding the peaks to the MGF text changes a path,
-  broken down by peptide type and length;
-- held out of the ``hard`` filter: the same program's 20 best paths re-ranked by fragment evidence (fewest bonds
-  without a matched ion, then most matched ions, then most matched intensity), top-1 and top-5.
+- the two programs behind the ``hard`` filter, run on the task file: the cheap de novo program of the generator
+  (``generators/peptide-sequencing/denovo.py``), top-1 and top-5, and its 20 best paths re-ranked by fragment evidence
+  (fewest bonds without a matched ion, then most matched ions, then most matched intensity), top-1 and top-5, broken
+  down by peptide type and length;
+- held out of the ``hard`` filter: the same program's 50 best paths re-ranked the same way, top-1 and top-5, run on
+  every task of at least 12 residues that both filter programs miss (so on ``hard`` at every cutoff of the sweep);
+- the sweep of the ``hard`` length cutoff L from 12 to 18: per L, the ``hard`` tasks per split, both filters' top-5
+  pass rates on the test tasks of at least L residues and the held-out program's rates on ``hard`` at that L.
 
     uv run scripts/peptide-sequencing/baselines.py --dataset ~/peptide-sequencing/dataset \\
         --json baselines.json --markdown baselines.md
@@ -50,8 +53,8 @@ import denovo  # noqa: E402
 SPLITS = ("train", "validation", "test")
 MASS_BIN_DA = 1.0
 LOOKUP_PPM = 20.0
-FRAGMENT_PPM = 20.0
-RERANK_PATHS = 20
+HELD_OUT_PATHS = 50
+SWEEP = range(12, 19)
 LENGTH_BINS = ((7, 9), (10, 12), (13, 16), (17, 25))
 
 
@@ -77,34 +80,18 @@ def passes_any(guesses: list[str], row: dict) -> float:
     )
 
 
-def parse(task_file: bytes) -> tuple[float, int, np.ndarray, np.ndarray]:
-    lines = task_file.decode().splitlines()
-    precursor = float(lines[1].split("=")[1])
-    charge = int(lines[2].split("=")[1].rstrip("+"))
-    peaks = np.array([line.split() for line in lines[3:-1]], dtype=float)
-    return precursor, charge, peaks[:, 0], peaks[:, 1]
-
-
-def evidence(seq: str, mz: np.ndarray, intensity: np.ndarray, charge: int) -> tuple[int, int, float]:
-    """(uncovered bonds, -matched ions, -matched intensity): smaller is better."""
-    m = np.array([denovo.RESIDUES[c] for c in seq])
-    prefix = np.cumsum(m)[:-1]
-    b = prefix + denovo.PROTON
-    y = m.sum() - prefix + denovo.H2O + denovo.PROTON
-    ions = [b, b - denovo.CO, y] + ([(b + denovo.PROTON) / 2, (y + denovo.PROTON) / 2] if charge == 3 else [])
-    table = np.stack(ions, axis=1)
-    i = np.clip(np.searchsorted(mz, table), 1, len(mz) - 1)
-    near = np.where(np.abs(table - mz[i - 1]) <= np.abs(mz[i] - table), i - 1, i)
-    hit = np.abs(mz[near] - table) <= FRAGMENT_PPM * 1e-6 * table
-    return int((~hit.any(axis=1)).sum()), -int(hit.sum()), -float(intensity[np.unique(near[hit])].sum())
-
-
 def program_answers(task_file: bytes) -> tuple[list[str], list[str]]:
-    """The program's top 5, and its top 20 re-ranked by evidence (answer form)."""
-    precursor, charge, mz, intensity = parse(task_file)
-    paths = denovo.sequence(mz, intensity, precursor, charge, k=RERANK_PATHS)
-    reranked = sorted(paths, key=lambda p: (evidence(p, mz, intensity, charge), p))
-    return [denovo.answer_form(p) for p in paths[: denovo.TOP_K]], [denovo.answer_form(p) for p in reranked]
+    """The program's top 5 and its top 20 re-ranked by evidence (answer form)."""
+    paths, reranked = denovo.program(task_file, k=denovo.RERANK_PATHS)
+    return [denovo.answer_form(p) for p in paths[: denovo.TOP_K]], [
+        denovo.answer_form(p) for p in reranked[: denovo.TOP_K]
+    ]
+
+
+def held_out_answers(task_file: bytes) -> list[str]:
+    """The program's top 50 re-ranked by evidence, top 5 (answer form)."""
+    _, reranked = denovo.program(task_file, k=HELD_OUT_PATHS)
+    return [denovo.answer_form(p) for p in reranked[: denovo.TOP_K]]
 
 
 def residues(answer: str) -> list[str]:
@@ -180,7 +167,8 @@ def main() -> int:
     started = time.time()
     rows = load(root, "tasks")
     hard_ids = {r["task_id"] for r in load(root, "hard")}
-    print(f"{len(rows)} tasks, {len(hard_ids)} hard ({time.time() - started:.0f}s)", flush=True)
+    min_length = json.loads((root / "build_report.json").read_text())["settings"]["hard_min_length"]
+    print(f"{len(rows)} tasks, {len(hard_ids)} hard, cutoff {min_length} ({time.time() - started:.0f}s)", flush=True)
 
     train = [r for r in rows if r["split"] == "train"]
     bins: dict[tuple, list[dict]] = defaultdict(list)
@@ -191,7 +179,16 @@ def main() -> int:
 
     with ProcessPoolExecutor(args.workers) as pool:
         programs = list(pool.map(program_answers, [r["task_file"] for r in rows], chunksize=64))
-    print(f"de novo program run on {len(rows)} tasks ({time.time() - started:.0f}s)", flush=True)
+        print(f"de novo program and re-ranker run on {len(rows)} tasks ({time.time() - started:.0f}s)", flush=True)
+        dp5 = [passes_any(top5, r) for r, (top5, _) in zip(rows, programs)]
+        rr5 = [passes_any(reranked, r) for r, (_, reranked) in zip(rows, programs)]
+        unsolved = [
+            k
+            for k, r in enumerate(rows)
+            if (r["length"] >= min(SWEEP) and not dp5[k] and not rr5[k]) or r["task_id"] in hard_ids
+        ]
+        held = dict(zip(unsolved, pool.map(held_out_answers, [rows[k]["task_file"] for k in unsolved], chunksize=16)))
+    print(f"held-out program run on {len(unsolved)} unsolved long tasks ({time.time() - started:.0f}s)", flush=True)
 
     names = [
         "mass-bin prior, told the length (pass@1)",
@@ -201,15 +198,17 @@ def main() -> int:
         "composition told, random order (pass@1, expected)",
         "composition told, random order (pass@5, expected)",
         "composition told, four sorted orders (pass@4)",
-        "de novo program (pass@1)",
-        "de novo program (pass@5)",
-        "held out: program top 20 re-ranked by fragment evidence (pass@1)",
-        "held out: program top 20 re-ranked by fragment evidence (pass@5)",
+        "filter: de novo program (pass@1)",
+        "filter: de novo program (pass@5)",
+        "filter: program top 20 re-ranked by fragment evidence (pass@1)",
+        "filter: program top 20 re-ranked by fragment evidence (pass@5)",
+        "held out: program top 50 re-ranked by fragment evidence (pass@1)",
+        "held out: program top 50 re-ranked by fragment evidence (pass@5)",
     ]
     outcomes: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     clusters: dict[str, list[str]] = defaultdict(list)
-    disagreements = 0
-    for r, (top5, reranked) in zip(rows, programs):
+    disagreements = Counter()
+    for k, (r, (top5, reranked)) in enumerate(zip(rows, programs)):
         precursor_mass = (r["precursor_mz"] - scoring.PROTON) * r["charge"]
         same_bin = [
             o
@@ -226,8 +225,12 @@ def main() -> int:
             if r["split"] != "train" or o["group_id"] != r["group_id"]
         ]
         n_orders = orderings(r["answer"])
-        dp_rank = next((k + 1 for k, a in enumerate(top5) if passes_any([a], r)), 0)
-        disagreements += dp_rank != r["dp_rank"]
+        dp_rank = next((j + 1 for j, a in enumerate(top5) if passes_any([a], r)), 0)
+        rerank_rank = next((j + 1 for j, a in enumerate(reranked) if passes_any([a], r)), 0)
+        hard = r["length"] >= min_length and dp_rank == 0 and rerank_rank == 0
+        disagreements["dp_rank"] += dp_rank != r["dp_rank"]
+        disagreements["rerank_rank"] += rerank_rank != r["rerank_rank"]
+        disagreements["hard"] += hard != (r["task_id"] in hard_ids)
         values = [
             passes_any(prior[:1], r),
             passes_any(prior[:5], r),
@@ -238,69 +241,129 @@ def main() -> int:
             passes_any(sorted_orderings(r["answer"]), r),
             float(dp_rank == 1),
             float(dp_rank > 0),
-            passes_any(reranked[:1], r),
-            passes_any(reranked[:5], r),
+            float(rerank_rank == 1),
+            float(rerank_rank > 0),
         ]
         scopes = ["all", r["split"]]
         if r["task_id"] in hard_ids:
+            values += [passes_any(held[k][:1], r), passes_any(held[k][:5], r)]
             scopes += ["hard all", f"hard {r['split']}"]
         length_bin = next(f"{a}-{b}" for a, b in LENGTH_BINS if a <= r["length"] <= b)
         for scope in scopes:
-            for name, value in zip(names, values):
+            for name, value in zip(names, values if scope.startswith("hard") else values[:11]):
                 outcomes[scope][name].append(value)
             clusters[scope].append(r["case_id"])
             if scope in ("all", "test"):
                 for group in (f"type {r['pool_type']}", f"length {length_bin}"):
-                    outcomes[f"{scope}|{group}"]["dp1"].append(values[7])
-                    outcomes[f"{scope}|{group}"]["dp5"].append(values[8])
+                    for name, value in (("dp1", values[7]), ("dp5", values[8]), ("rr5", values[10])):
+                        outcomes[f"{scope}|{group}"][name].append(value)
                     clusters[f"{scope}|{group}"].append(r["case_id"])
-    print(f"the de novo program on the rounded MGF text differs from the dp_rank column on {disagreements} tasks")
+        for n in SWEEP:
+            if r["length"] < n:
+                continue
+            if r["split"] == "test":
+                outcomes[f"sweep {n} test"]["dp5"].append(values[8])
+                outcomes[f"sweep {n} test"]["rr5"].append(values[10])
+                clusters[f"sweep {n} test"].append(r["case_id"])
+            if not values[8] and not values[10]:
+                held5 = passes_any(held[k][:5], r)
+                for scope in (f"sweep {n} hard {r['split']}", f"sweep {n} hard all"):
+                    outcomes[scope]["held5"].append(held5)
+                    clusters[scope].append(r["case_id"])
+    print(f"disagreements with the stored flags: {dict(disagreements)}", flush=True)
 
     results = {scope: {n: summarize(v, clusters[scope]) for n, v in outcomes[scope].items()} for scope in outcomes}
     scopes = ("test", "all", "hard test", "hard all")
     header = ["policy"] + [f"{s.replace('all', 'all splits')} ({results[s][names[0]]['n']:,})" for s in scopes]
-    main_table = table(header, [[n] + [percent(results[s][n]) for s in scopes] for n in names])
+    main_table = table(
+        header,
+        [[n] + [percent(results[s][n]) if n in results[s] else "not run" for s in scopes] for n in names],
+    )
     groups = sorted(
         {k.split("|")[1] for k in outcomes if "|" in k},
         key=lambda g: (g.startswith("length"), int(g.split()[1].split("-")[0]) if g.startswith("length") else g),
     )
     group_table = table(
-        ["tasks", "test n", "test pass@1", "test pass@5", "all n", "all pass@1", "all pass@5"],
+        ["tasks", "test n", "test pass@1", "test pass@5", "test re-ranked pass@5", "all n", "all pass@5"]
+        + ["all re-ranked pass@5"],
         [
             [g]
             + [
                 x
                 for s in ("test", "all")
                 for x in (
-                    f"{results.get(f'{s}|{g}', {}).get('dp1', {'n': 0})['n']:,}",
-                    percent(results[f"{s}|{g}"]["dp1"]) if f"{s}|{g}" in results else "n/a",
+                    f"{results[f'{s}|{g}']['dp1']['n']:,}" if f"{s}|{g}" in results else "0",
+                    *([percent(results[f"{s}|{g}"]["dp1"]) if f"{s}|{g}" in results else "n/a"] if s == "test" else []),
                     percent(results[f"{s}|{g}"]["dp5"]) if f"{s}|{g}" in results else "n/a",
+                    percent(results[f"{s}|{g}"]["rr5"]) if f"{s}|{g}" in results else "n/a",
                 )
             ]
             for g in groups
         ],
+    )
+
+    def count(scope: str) -> int:
+        return results[scope]["held5"]["n"] if scope in results else 0
+
+    sweep_rows = []
+    for n in SWEEP:
+        hard_counts = [count(f"sweep {n} hard {s}") for s in SPLITS]
+        sweep_rows.append(
+            [f"{n}{' (used)' if n == min_length else ''}"]
+            + [f"{c:,}" for c in hard_counts]
+            + [
+                f"{results[f'sweep {n} test']['dp5']['n']:,}",
+                percent(results[f"sweep {n} test"]["dp5"]),
+                percent(results[f"sweep {n} test"]["rr5"]),
+                percent(results[f"sweep {n} hard test"]["held5"]) if count(f"sweep {n} hard test") else "n/a",
+                percent(results[f"sweep {n} hard all"]["held5"]) if count(f"sweep {n} hard all") else "n/a",
+            ]
+        )
+    sweep_table = table(
+        ["L", "hard train", "hard validation", "hard test", "test tasks >= L", "program pass@5", "re-ranked pass@5"]
+        + ["held out pass@5, hard test", "held out pass@5, hard all"],
+        sweep_rows,
     )
     note = (
         "Pass rates under the environment's scorer, with 95% intervals clustered by `case_id`. The two prior "
         "policies use train tasks only (train tasks are judged against other groups), and the build drops every task "
         "the length-and-mass-bin prior or a sorted composition passes, so those rows read 0 by construction. The "
         "random-order rows are exact expectations for a guesser told the residues. The `hard` config holds the tasks "
-        "the de novo program misses at top-5, so its program rows read 0 there, except for the few tasks (counted in "
-        "`dp_rank_disagreements`) where the build ran the program on the unrounded source peaks and this script runs it on "
-        "the rounded MGF text; the re-ranked program is held out of that filter."
+        f"of at least {min_length} residues that both filter programs miss at top-5, so their rows read 0 there. The "
+        "held-out program (50 paths re-ranked) is not part of the filter; it was run only on the long tasks both "
+        "filters miss, so it reads `not run` on the full splits."
     )
-    markdown = main_table + "\n\n" + note + "\n\nThe de novo program by peptide type and length:\n\n" + group_table
+    sweep_note = (
+        "The `hard` cutoff L. Each row counts the tasks of at least L residues that both filter programs miss at "
+        "top-5; the pass rates of the two filters are on the test tasks of at least L residues, and those of the "
+        "held-out program on that row's `hard` set. The build uses the largest L that leaves at least 1,000 `hard` "
+        "test tasks."
+    )
+    markdown = (
+        main_table
+        + "\n\n"
+        + note
+        + "\n\n"
+        + sweep_note
+        + "\n\n"
+        + sweep_table
+        + "\n\nThe filter programs by peptide type and length:\n\n"
+        + group_table
+    )
     payload = {
         "dataset": str(root),
         "tasks": len(rows),
         "hard": len(hard_ids),
-        "dp_rank_disagreements": disagreements,
+        "hard_min_length": min_length,
+        "held_out_runs": len(unsolved),
+        "flag_disagreements": dict(disagreements),
         "results": results,
         "markdown": markdown,
     }
     Path(args.json).write_text(json.dumps(payload, indent=1))
     Path(args.markdown).write_text("# peptide-sequencing baselines\n\n" + markdown + "\n")
     print(main_table)
+    print(sweep_table)
     print(f"done in {time.time() - started:.0f}s")
     return 0
 

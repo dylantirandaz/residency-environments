@@ -24,7 +24,8 @@ and each peptide gives one task. No step uses a model.
    spectra by how well the sequence explains them and test them in that order against the uniqueness rule until one
    passes, stage the result under ``<work-dir>/stage`` and delete the file. An interrupted build resumes per file.
 3. Keep each peptide's best accepted spectrum, group peptides that share a 7-residue stretch, split the groups 80/10/10,
-   drop guessable spectra, flag the ones the cheap de novo program (``denovo.py``) solves and write the dataset.
+   drop guessable spectra, run the cheap de novo program (``denovo.py``) and its re-ranker on every task file, and
+   write the dataset; ``hard`` keeps the peptides of at least ``HARD_MIN_LENGTH`` residues that neither solves.
 
     uv run generators/peptide-sequencing/build_dataset.py --work-dir ~/peptide-sequencing
 
@@ -177,7 +178,8 @@ FRAGMENT_PPM = 20.0
 ALTERNATIVE_PPM = 20.0
 """An alternative sequence competes when its mass lies this close to the measured precursor mass."""
 DENOVO_ALTERNATIVES = 10
-"""How many de novo paths the uniqueness rule tests; the ``dp_*`` flags use the first ``denovo.TOP_K``."""
+"""How many de novo paths (on the source peaks) the uniqueness rule tests. The ``dp_*`` and ``rerank_*`` flags come
+from a separate run of the program on the task file itself."""
 INTENSITY_SLACK = 1e-9
 """Relative slack when comparing summed intensities, for floating-point rounding."""
 
@@ -185,6 +187,11 @@ SEED = "peptide-sequencing-v1"
 SPLIT_SHARES = {"test": 0.1, "validation": 0.1}
 SPLITS = ("train", "validation", "test")
 CONFIGS = ("tasks", "hard")
+HARD_MIN_LENGTH = 15
+"""``hard`` keeps tasks of at least this many residues that neither the program nor its re-ranker solves at top-5:
+the largest length in ``HARD_SWEEP`` that leaves at least 1,000 ``hard`` test tasks (the sweep is in
+``build_report.json`` under ``counts.hard_by_min_length``)."""
+HARD_SWEEP = tuple(range(12, 19))
 KMER = 7
 LARGE_GROUP_SHARE = 0.01
 """A group holding more than this share of all tasks goes to train, so that no split depends on one group."""
@@ -847,8 +854,7 @@ def task_rows(accepted: pa.Table, chosen: list[int], proteins: dict) -> list[dic
     for m in meta:
         key = m["key"]
         total = residue_mass(key) + denovo.H2O
-        paths = m.pop("denovo_paths")[: denovo.TOP_K]
-        dp_rank = paths.index(key) + 1 if key in paths else 0
+        m.pop("denovo_paths")
         project, pool_type = POOLS[m["pool"]]
         expected = theoretical_mz(key, m["charge"])
         m.update(
@@ -863,9 +869,6 @@ def task_rows(accepted: pa.Table, chosen: list[int], proteins: dict) -> list[dic
                 "precursor_mass": total,
                 "precursor_error_ppm": (m["precursor_mz"] - expected) / expected * 1e6,
                 "runner_up": None if m["runner_up"] is None else denovo.answer_form(m["runner_up"]),
-                "dp_top5": [denovo.answer_form(p) for p in paths],
-                "dp_rank": dp_rank,
-                "dp_solved": dp_rank == 1,
                 "memory_genes": memory_genes(case_of(key), proteins),
                 "pool_type": pool_type,
                 "pride_project": project,
@@ -881,6 +884,24 @@ def task_rows(accepted: pa.Table, chosen: list[int], proteins: dict) -> list[dic
         )
         m["n_peaks"] = None
     return meta
+
+
+def program_flags(task_file: bytes, key: str) -> dict:
+    """The de novo program's and the re-ranker's top five on the task file, and the key's place in each (0: absent)."""
+    paths, reranked = denovo.program(task_file)
+    dp, rr = paths[: denovo.TOP_K], reranked[: denovo.TOP_K]
+    dp_rank = dp.index(key) + 1 if key in dp else 0
+    return {
+        "dp_top5": [denovo.answer_form(p) for p in dp],
+        "dp_rank": dp_rank,
+        "dp_solved": dp_rank == 1,
+        "rerank_top5": [denovo.answer_form(p) for p in rr],
+        "rerank_rank": rr.index(key) + 1 if key in rr else 0,
+    }
+
+
+def in_hard(row: dict, min_length: int = HARD_MIN_LENGTH) -> bool:
+    return row["length"] >= min_length and row["dp_rank"] == 0 and row["rerank_rank"] == 0
 
 
 def features():
@@ -916,6 +937,9 @@ def features():
         "dp_top5": List(Value("string")),
         "dp_rank": Value("int32"),
         "dp_solved": Value("bool"),
+        "rerank_top5": List(Value("string")),
+        "rerank_rank": Value("int32"),
+        "hard": Value("bool"),
         "memory_risk": Value("bool"),
         "memory_genes": List(Value("string")),
         "log10_orderings": Value("float64"),
@@ -943,7 +967,7 @@ def write_splits(out: Path, rows: list[dict], files: dict[str, bytes]) -> dict:
         summary[config] = {}
         for split in SPLITS:
             members = sorted(
-                (r for r in rows if r["split"] == split and (config == "tasks" or r["dp_rank"] == 0)),
+                (r for r in rows if r["split"] == split and (config == "tasks" or r["hard"])),
                 key=lambda r: r["rank"],
             )
             records = {key: [files[r["task_id"]] if key == "task_file" else r[key] for r in members] for key in columns}
@@ -957,7 +981,7 @@ def write_splits(out: Path, rows: list[dict], files: dict[str, bytes]) -> dict:
             summary[config][split] = split_summary(members, nbytes, shards)
             print(f"{config}/{split}: {summary[config][split]['tasks']} tasks, {shards} shards", flush=True)
         summary[config]["all"] = split_summary(
-            [r for r in rows if config == "tasks" or r["dp_rank"] == 0],
+            [r for r in rows if config == "tasks" or r["hard"]],
             sum(summary[config][s]["file_bytes"] for s in SPLITS),
             sum(summary[config][s]["shards"] for s in SPLITS),
         )
@@ -973,6 +997,8 @@ def split_summary(members: list[dict], nbytes: int, shards: int) -> dict:
         "file_bytes": nbytes,
         "dp_solved": sum(r["dp_solved"] for r in members),
         "dp_top5": sum(r["dp_rank"] > 0 for r in members),
+        "rerank_top5": sum(r["rerank_rank"] > 0 for r in members),
+        "hard": sum(r["hard"] for r in members),
         "memory_risk": sum(r["memory_risk"] for r in members),
         "runner_up_close": sum(r["runner_up_close"] for r in members),
         "oxidised": sum(r["oxidised"] for r in members),
@@ -993,7 +1019,7 @@ def split_summary(members: list[dict], nbytes: int, shards: int) -> dict:
     }
 
 
-def assemble(work: Path, out: Path, summaries: list[dict], sources: dict, partial: bool) -> None:
+def assemble(work: Path, out: Path, summaries: list[dict], sources: dict, partial: bool, workers: int) -> None:
     accepted, tested = load_stage(work, summaries)
     chosen = best_per_peptide(accepted)
     rows = task_rows(accepted, chosen, sources["proteins"])
@@ -1023,6 +1049,12 @@ def assemble(work: Path, out: Path, summaries: list[dict], sources: dict, partia
         )
         for rank, r in enumerate(members):
             r["rank"] = rank
+    with ProcessPoolExecutor(workers) as pool:
+        flags = pool.map(program_flags, [files[r["task_id"]] for r in kept], [r["key"] for r in kept], chunksize=64)
+        for r, f in zip(kept, flags):
+            r.update(f)
+            r["hard"] = in_hard(r)
+    print(f"de novo program and re-ranker run on {len(kept)} task files", flush=True)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -1083,7 +1115,9 @@ def counts(summaries, accepted, tested, chosen, rows, kept, passed, group_sizes,
         "guessable_by_policy": {p: len(v) for p, v in passed.items()},
         "guessable_dropped": len(rows) - len(kept),
         "tasks": len(kept),
-        "hard_tasks": sum(r["dp_rank"] == 0 for r in kept),
+        "hard_tasks": sum(r["hard"] for r in kept),
+        "hard_by_min_length": hard_sweep(kept),
+        "rerank_top5_tasks": sum(r["rerank_rank"] > 0 for r in kept),
         "memory_risk_tasks": sum(r["memory_risk"] for r in kept),
         "runner_up_close_tasks": sum(r["runner_up_close"] for r in kept),
         "dp_solved_tasks": sum(r["dp_solved"] for r in kept),
@@ -1092,6 +1126,22 @@ def counts(summaries, accepted, tested, chosen, rows, kept, passed, group_sizes,
             "median": float(np.median([r["file_size"] for r in kept])),
         },
     }
+
+
+def hard_sweep(kept: list[dict]) -> dict:
+    """Per minimum length and split: tasks that long, how many each filter solves at top-5, and what is left."""
+    sweep = {}
+    for n in HARD_SWEEP:
+        sweep[str(n)] = {}
+        for split in SPLITS:
+            long = [r for r in kept if r["split"] == split and r["length"] >= n]
+            sweep[str(n)][split] = {
+                "tasks": len(long),
+                "dp_top5": sum(r["dp_rank"] > 0 for r in long),
+                "rerank_top5": sum(r["rerank_rank"] > 0 for r in long),
+                "hard": sum(in_hard(r, n) for r in long),
+            }
+    return sweep
 
 
 def provenance(summaries: list[dict], sources: dict) -> dict:
@@ -1127,6 +1177,10 @@ def settings() -> dict:
         "mass_bin_da": MASS_BIN_DA,
         "blind_guesses": BLIND_GUESSES,
         "close_intensity": CLOSE_INTENSITY,
+        "rerank_paths": denovo.RERANK_PATHS,
+        "rerank_fragment_ppm": denovo.FRAGMENT_PPM,
+        "hard_min_length": HARD_MIN_LENGTH,
+        "hard_sweep": list(HARD_SWEEP),
         "task_file_name": TASK_FILE_NAME,
         "question": QUESTION,
     }
@@ -1244,10 +1298,15 @@ removed. The file carries no title, scan number, retention time or sequence.
 1. **Guessable spectra dropped.** A spectrum goes if the most common train sequence of its length and 1 Da precursor
    bin (train rows: other groups only) equals it, or if a composition-only guess passes (the residues sorted up or
    down, either with K and R last, or every ordering when there are at most five).
-1. **Flags.** `dp_top5` holds the five best answers of a short spectrum-graph dynamic program (`denovo.py` in the
-   generator); `dp_solved` is true when its first answer is right. The `hard` config keeps the tasks whose key is not
-   among the five. `memory_risk` marks peptides found in the canonical sequence of one of the 50 human genes with the
-   most PubMed records (NCBI `gene2pubmed`), where a model may remember the sequence.
+1. **Flags.** Two cheap programs read each task file. `dp_top5` holds the five best answers of a short
+   spectrum-graph dynamic program (`denovo.py` in the generator); `dp_solved` is true when its first answer is right.
+   `rerank_top5` holds the same program's $rerank_paths best paths re-ranked by fragment evidence (fewest uncovered
+   bonds, then most matched ions, then most matched intensity). `dp_rank` and `rerank_rank` give the key's place in
+   each list (0: absent). `memory_risk` marks peptides found in the canonical sequence of one of the 50 human genes
+   with the most PubMed records (NCBI `gene2pubmed`), where a model may remember the sequence.
+1. **The `hard` config.** The tasks of at least $hard_min_length residues whose key is in neither top five (column
+   `hard`). Rows keep their `tasks` split and rank. The length cutoff is the largest in 12 to 18 that leaves at least
+   1,000 `hard` test tasks (table below).
 
 No model is used at any step.
 
@@ -1264,6 +1323,11 @@ $peptide_table
 $split_table
 
 $pool_table
+
+`hard` by minimum length (L): tasks of at least L residues, how many each program solves at top-5, and how many
+neither solves. The build uses L = $hard_min_length.
+
+$sweep_table
 
 ## Columns
 
@@ -1293,10 +1357,10 @@ $baselines
   more and leaves no more bonds uncovered, and the key wins only on matched intensity, by less than 5%. Those keys
   rest on small peaks; filter on the column for a stricter set.
 - Peptides from well-studied proteins could be completed from memory; `memory_risk` flags the obvious ones only.
-- The cheap program solves $dp_solved of the $tasks tasks at top-1 and $dp_top5 at top-5; `hard` holds the
-  $hard others. `hard` is a filter on one cheap program, not a measure of difficulty: the same program's 20 best
-  paths re-ranked by fragment evidence (see Baselines) still solve part of `hard`, because the build's rule only
-  admits spectra whose key explains nearly every bond.
+- The cheap program solves $dp_solved of the $tasks tasks at top-1 and $dp_top5 at top-5, and its re-ranker
+  $rerank_top5 at top-5. `hard` ($hard tasks) is a filter on these two programs and on length, not a measure of
+  difficulty: a wider search by the same program, held out of the filter (see Baselines), still solves part of it,
+  because the uniqueness rule only admits spectra whose key explains nearly every bond.
 - The key is the synthesised sequence plus an inferred oxidation call: $oxidised tasks carry `M(ox)`, whose
   presence rests on the precursor mass and whose site comes from the source's search-engine identification.
 - "No blind guess passes" holds for the listed policies only (mass-bin prior, composition guesses; see Baselines). A
@@ -1305,9 +1369,9 @@ $baselines
   `SLFEDKR`) and none in validation or test. They were not removed.
 - The uniqueness test ran on the unrounded float32 source peaks, while the task file holds them rounded to 5
   decimals. A fragment ion within 0.01 ppm of the 20 ppm cutoff can flip: an independent re-run on the file text
-  rejected 2 of the 15,806 test tasks (0.013%); a similar share is expected elsewhere. The same rounding makes the
-  de novo program on the file text differ from the stored `dp_rank` on a few tasks (counted in Baselines).
-- No model has been run on these tasks.
+  rejected 2 of the 15,806 test tasks (0.013%); a similar share is expected elsewhere. The `dp_*` and `rerank_*`
+  flags are computed on the file text, so they match what a script run on the task file gets.
+- No model evaluation has been published for these tasks.
 
 Built by `generators/peptide-sequencing/build_dataset.py` (seed `$seed`). `build_report.json` records the settings,
 the source files with their SHA-256, the PRIDE records, the pinned UniProt sequences, every split's groups and the
@@ -1351,6 +1415,8 @@ COLUMN_DOCS = [
         "the runner-up matches as many ions or more, no more uncovered bonds, and at least 95% of the key's intensity",
     ),
     ("`dp_top5`, `dp_rank`, `dp_solved`", "the de novo program's five answers, the key's place in them (0: absent)"),
+    ("`rerank_top5`, `rerank_rank`", "its 20 best paths re-ranked by fragment evidence: top five, the key's place"),
+    ("`hard`", "the task is in the `hard` config (long enough, and in neither top five)"),
     ("`memory_risk`, `memory_genes`", "the peptide lies in a top-50 studied protein, and which"),
     ("`log10_orderings`", "log10 of the number of distinct orderings of the key's residues"),
     ("`pool`, `pool_type`, `pride_project`", "ProteomeTools pool, peptide type and PRIDE project"),
@@ -1409,6 +1475,11 @@ def dataset_card(report: dict, baselines: dict | None) -> str:
             ["dropped: mass-bin prior passes", c["guessable_by_policy"]["mass_bin_prior"]],
             ["dropped: composition-only guess passes", c["guessable_by_policy"]["composition"]],
             ["tasks", c["tasks"]],
+            [
+                f"tasks of at least {report['settings']['hard_min_length']} residues",
+                sum(v["tasks"] for v in c["hard_by_min_length"][str(report["settings"]["hard_min_length"])].values()),
+            ],
+            ["`hard` (of those, in neither program's top five)", c["hard_tasks"]],
         ],
     )
     configs = report["configs"]
@@ -1416,9 +1487,29 @@ def dataset_card(report: dict, baselines: dict | None) -> str:
     for config in CONFIGS:
         for split in [*SPLITS, "all"]:
             s = configs[config][split]
-            split_rows.append([config, split, s["tasks"], s["cases"], s["groups"], s["dp_solved"], s["memory_risk"]])
+            split_rows.append(
+                [config, split, s["tasks"], s["cases"], s["groups"], s["dp_solved"], s["dp_top5"], s["rerank_top5"]]
+                + [s["memory_risk"]]
+            )
     split_table = markdown_table(
-        ["config", "split", "tasks", "peptides (case_id)", "groups", "dp_solved", "memory_risk"], split_rows
+        ["config", "split", "tasks", "peptides (case_id)", "groups", "dp_solved", "dp top-5", "rerank top-5"]
+        + ["memory_risk"],
+        split_rows,
+    )
+    sweep = c["hard_by_min_length"]
+    sweep_table = markdown_table(
+        ["L", "tasks test", "dp top-5 test", "rerank top-5 test", *[f"hard {s}" for s in SPLITS], "hard all"],
+        [
+            [
+                int(n),
+                v["test"]["tasks"],
+                v["test"]["dp_top5"],
+                v["test"]["rerank_top5"],
+                *[v[s]["hard"] for s in SPLITS],
+                sum(v[s]["hard"] for s in SPLITS),
+            ]
+            for n, v in sorted(sweep.items(), key=lambda kv: int(kv[0]))
+        ],
     )
     pool_types = sorted(configs["tasks"]["all"]["by_pool_type"])
     pool_table = markdown_table(
@@ -1447,12 +1538,16 @@ def dataset_card(report: dict, baselines: dict | None) -> str:
         peptide_table=peptide_table,
         split_table=split_table,
         pool_table=pool_table,
+        sweep_table=sweep_table,
+        hard_min_length=report["settings"]["hard_min_length"],
+        rerank_paths=report["settings"]["rerank_paths"],
+        rerank_top5=f"{c['rerank_top5_tasks']:,}",
         column_table=markdown_table(["column", "meaning"], [list(row) for row in COLUMN_DOCS]),
         baselines=baselines["markdown"]
         if baselines
         else "Not yet measured: run `scripts/peptide-sequencing/baselines.py` and rebuild the card with `--card-only`.",
         dp_solved=f"{c['dp_solved_tasks']:,}",
-        dp_top5=f"{tasks - c['hard_tasks']:,}",
+        dp_top5=f"{configs['tasks']['all']['dp_top5']:,}",
         hard=f"{c['hard_tasks']:,}",
         close=f"{c['runner_up_close_tasks']:,}",
         seed=report["settings"]["seed"],
@@ -1489,7 +1584,7 @@ def main() -> None:
         summaries = stage_all(work, indices, args.row_groups, args.workers)
     if any(s["row_groups"] != args.row_groups for s in summaries):
         raise SystemExit("the stage holds files read with another --row-groups setting")
-    assemble(work, out, summaries, sources, partial)
+    assemble(work, out, summaries, sources, partial, args.workers)
 
 
 if __name__ == "__main__":

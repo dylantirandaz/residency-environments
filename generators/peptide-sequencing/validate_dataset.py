@@ -10,7 +10,7 @@
 Independent of the builder: nothing is imported from ``build_dataset.py``. This script has its own residue masses,
 fragment ions, spectrum rules, alternative search, uniqueness rule, peptide groups, split, guess policies and order.
 Only the cheap de novo program (``denovo.py``, which sets the ``dp_*`` flags) is shared, as its output is a flag, not
-a key.
+a key; this script re-ranks its paths with its own evidence function to check the ``rerank_*`` flags.
 
 1. **Source** (skip with ``--no-source``): every pinned parquet file of the Hub copy is downloaded again, checked
    against its SHA-256 and read in full. Each row's first failed spectrum rule is recomputed and the funnel must equal
@@ -21,7 +21,9 @@ a key.
    the file against the staged peaks, the spectrum rules, the stored evidence, the uniqueness rule (re-run with this
    script's own alternative search plus the de novo paths), the runner-up, the de novo flags, the memory-risk flag,
    one task per peptide, the best accepted spectrum per peptide, the 7-residue groups, the group-disjoint split, the
-   guess policies, the seeded order, the ``hard`` subset and the counts in ``build_report.json``.
+   guess policies, the seeded order, the ``rerank_*`` flags and the ``hard`` flag (at least ``HARD_MIN_LENGTH``
+   residues, key in neither top five, both programs run on the task file), the ``hard`` subset and the counts and
+   length sweep in ``build_report.json``.
 3. **Scorer**: the environment's ``scoring.py`` must give 1 to every expected answer (also with I and L swapped and
    in lower case) and 0 to near misses (an adjacent swap, a dropped or added residue, M for M(ox), the runner-up).
 
@@ -118,6 +120,9 @@ PRECURSOR_TOLERANCE = 10 * PPM
 FRAGMENT_TOLERANCE = 20 * PPM
 ALTERNATIVE_TOLERANCE = 20 * PPM
 DE_NOVO_PATHS = 10
+RERANK_PATHS = 20
+HARD_MIN_LENGTH = 15
+HARD_SWEEP = range(12, 19)
 LENGTHS = range(7, 26)
 MIN_PEAKS = 60
 KMER = 7
@@ -136,7 +141,18 @@ QUESTION = (
     'End your reply with a line of the form "Answer: PEPTIDESEQ".'
 )
 PEAK_LINE = re.compile(rb"\d+\.\d{5} \d+\.\d")
-KEY_COLUMNS = ("task_id", "source_id", "group_id", "case_id", "rank", "answer", "dp_rank", "memory_risk")
+KEY_COLUMNS = (
+    "task_id",
+    "source_id",
+    "group_id",
+    "case_id",
+    "rank",
+    "answer",
+    "dp_rank",
+    "rerank_rank",
+    "hard",
+    "memory_risk",
+)
 
 
 class Problems:
@@ -272,6 +288,12 @@ def de_novo_paths(mz: np.ndarray, intensity: np.ndarray, precursor_mz: float, ch
     return [p.replace("m", "o") for p in denovo.sequence(mz, intensity, precursor_mz, charge, k=DE_NOVO_PATHS)]
 
 
+def rerank_order(seq: str, mz: np.ndarray, intensity: np.ndarray, charge: int) -> tuple:
+    """Fewest uncovered bonds, then most matched ions, then most matched intensity, then the sequence."""
+    ions, matched, uncovered = evidence(seq, mz, intensity, charge)
+    return uncovered, -ions, -matched, seq
+
+
 def unique_check(job: dict) -> list[str]:
     """Re-run the uniqueness rule, the evidence columns, the runner-up and the de novo flags for one row."""
     seq, charge, pmz = job["key"], job["charge"], job["precursor_mz"]
@@ -285,9 +307,16 @@ def unique_check(job: dict) -> list[str]:
     if abs(key_ev[1] / total - job["matched_intensity_fraction"]) > 1e-9:
         problems.append("matched intensity fraction differs")
     paths = de_novo_paths(mz, intensity, pmz, charge)
+    file_pmz, file_charge, file_mz, file_intensity, _ = parse_mgf(job["task_file"])
+    on_file = [
+        p.replace("m", "o") for p in denovo.sequence(file_mz, file_intensity, file_pmz, file_charge, k=RERANK_PATHS)
+    ]
     stored = [to_internal(p) for p in job["dp_top5"]]
-    if stored != paths[: denovo.TOP_K]:
-        problems.append(f"dp_top5 {job['dp_top5']} differs from the program's {paths[: denovo.TOP_K]}")
+    if stored != on_file[: denovo.TOP_K]:
+        problems.append(f"dp_top5 {job['dp_top5']} differs from the program's {on_file[: denovo.TOP_K]}")
+    reranked = sorted(on_file, key=lambda p: rerank_order(p, file_mz, file_intensity, file_charge))
+    if [to_internal(p) for p in job["rerank_top5"]] != reranked[: denovo.TOP_K]:
+        problems.append(f"rerank_top5 {job['rerank_top5']} differs from the re-ranked {reranked[: denovo.TOP_K]}")
     local = same_mass_alternatives(seq, target)
     tolerance = ALTERNATIVE_TOLERANCE * (target + WATER)
     from_paths = {p for p in paths if p != seq and abs(mass_of(p) - target) <= tolerance} - local
@@ -684,6 +713,17 @@ def main() -> int:
             sid,
         )
         problems.check(r["dp_solved"] == (r["dp_rank"] == 1), "dp_solved", sid)
+        rerank = [to_internal(p) for p in r["rerank_top5"]]
+        problems.check(
+            r["rerank_rank"] == (rerank.index(seq) + 1 if seq in rerank else 0) and len(rerank) <= 5,
+            "rerank_rank",
+            sid,
+        )
+        problems.check(
+            r["hard"] == (r["length"] >= HARD_MIN_LENGTH and r["dp_rank"] == 0 and r["rerank_rank"] == 0),
+            "hard flag",
+            sid,
+        )
         close = r["runner_up"] is not None and (
             r["runner_up_matched_ions"] >= r["matched_ions"]
             and r["runner_up_uncovered_bonds"] <= r["uncovered_bonds"]
@@ -764,12 +804,12 @@ def main() -> int:
         expected = sorted(members, key=lambda r: hashlib.sha256(f"{SEED}:rank:{r['task_id']}".encode()).hexdigest())
         problems.check([r["task_id"] for r in expected] == [r["task_id"] for r in members], "seeded order", split)
         problems.check([r["rank"] for r in members] == list(range(len(members))), "rank values", split)
-        hard = [r["task_id"] for r in members if r["dp_rank"] == 0]
-        problems.check([r["task_id"] for r in configs["hard"][split]] == hard, "hard is the dp_rank 0 subset", split)
+        hard = [r["task_id"] for r in members if r["hard"]]
+        problems.check([r["task_id"] for r in configs["hard"][split]] == hard, "hard is the hard-flag subset", split)
         problems.check(
             all(
                 h == {k: v for k, v in t.items() if k != "split"}
-                for h, t in zip(configs["hard"][split], [r for r in members if r["dp_rank"] == 0])
+                for h, t in zip(configs["hard"][split], [r for r in members if r["hard"]])
             ),
             "hard rows equal tasks rows",
             split,
@@ -779,6 +819,27 @@ def main() -> int:
             n = len(configs[config][split])
             problems.check(stats["tasks"] == n, "report counts", f"{config}/{split}")
     problems.check(report["counts"]["tasks"] == len(rows), "report task count")
+    problems.check(report["settings"]["hard_min_length"] == HARD_MIN_LENGTH, "report hard length")
+    sweep = report["counts"]["hard_by_min_length"]
+    for n in HARD_SWEEP:
+        for split in SPLITS:
+            long = [r for r in rows if r["split"] == split and r["length"] >= n]
+            expected = {
+                "tasks": len(long),
+                "dp_top5": sum(r["dp_rank"] > 0 for r in long),
+                "rerank_top5": sum(r["rerank_rank"] > 0 for r in long),
+                "hard": sum(r["dp_rank"] == 0 and r["rerank_rank"] == 0 for r in long),
+            }
+            problems.check(sweep[str(n)][split] == expected, "report length sweep", f"{n}/{split}")
+    problems.check(
+        sum(sweep[str(HARD_MIN_LENGTH)][s]["hard"] for s in SPLITS) == report["counts"]["hard_tasks"],
+        "report hard count",
+    )
+    problems.check(
+        sweep[str(HARD_MIN_LENGTH)]["test"]["hard"] >= 1000
+        and all(sweep[str(n)]["test"]["hard"] < 1000 for n in HARD_SWEEP if n > HARD_MIN_LENGTH),
+        "hard length is the largest leaving 1,000 test tasks",
+    )
 
     # uniqueness, evidence, runner-up and de novo flags
     jobs = []
@@ -792,6 +853,7 @@ def main() -> int:
                 "key": to_internal(r["answer"]),
                 "mz": s["mz"],
                 "intensity": s["intensity"],
+                "task_file": r["task_file"],
                 **{
                     k: r[k]
                     for k in (
@@ -806,6 +868,7 @@ def main() -> int:
                         "runner_up_intensity_fraction",
                         "runner_up_uncovered_bonds",
                         "dp_top5",
+                        "rerank_top5",
                     )
                 },
             }

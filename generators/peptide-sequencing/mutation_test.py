@@ -32,6 +32,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset
 
+HARD_MIN_LENGTH = 15
+"""The build's ``hard`` length cutoff."""
+
 
 def swap_adjacent(answer: str) -> str:
     tokens = re.findall(r"M\(ox\)|[A-Z]", answer)
@@ -127,9 +130,26 @@ def plant(rows: list[dict], hard: list[dict], train_group: str, stage: pa.Table)
     second["rank"] = first["rank"]
     faults.append(("rank: duplicated", "rank values", "test"))
 
-    row = next(r for r in pick if r["dp_rank"] == 0)
+    row = next(r for r in pick if r["hard"])
     hard[:] = [h for h in hard if h["task_id"] != row["task_id"]]
-    faults.append(("hard: one unsolved task left out", "hard is the dp_rank 0 subset", "test"))
+    faults.append(("hard: one hard task left out", "hard is the hard-flag subset", "test"))
+
+    row = next(r for r in pick if r["length"] < HARD_MIN_LENGTH and r["dp_rank"] == 0 and r["rerank_rank"] == 0)
+    row["hard"] = True
+    add_to_hard(hard, row)
+    fault("hard: a peptide shorter than the cutoff added", "hard flag", row)
+
+    row = next(r for r in pick if r["length"] >= HARD_MIN_LENGTH and r["dp_rank"] == 0 and r["rerank_rank"] > 0)
+    row["rerank_top5"] = [p for p in row["rerank_top5"] if p != row["answer"].replace("I", "L")]
+    row["rerank_rank"], row["hard"] = 0, True
+    add_to_hard(hard, row)
+    fault(
+        "hard: a re-ranker-solved task added (key dropped from rerank_top5)",
+        "uniqueness, evidence and de novo flags",
+        row,
+        "task_id",
+        ": rerank_top5",
+    )
 
     # Remove the peaks behind one bond's ions from the staged spectrum: an adjacent swap then explains it as well.
     row = next(r for r in pick if r["source_id"] in set(stage.column("source_id").to_pylist()))
@@ -142,6 +162,12 @@ def plant(rows: list[dict], hard: list[dict], train_group: str, stage: pa.Table)
         ": [^;]* explains the spectrum as well as the key",
     )
     return faults, stage
+
+
+def add_to_hard(hard: list[dict], row: dict) -> None:
+    """Insert a copy of ``row`` into the ``hard`` rows at its rank."""
+    hard.append(dict(row))
+    hard.sort(key=lambda h: h["rank"])
 
 
 def remove_bond_peaks(stage: pa.Table, row: dict) -> pa.Table:

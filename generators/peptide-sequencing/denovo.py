@@ -14,7 +14,11 @@ only what a task file holds: the peaks, the precursor m/z and the charge.
    ``k`` best distinct paths into every node; a path's score is the sum of its node scores minus a small penalty for
    each edge's mass error.
 
-Sequences use one character per residue: the 19 one-letter codes without ``I`` (``L`` stands for both) and ``m`` for
+4. The re-ranker (``reranked``) takes the program's ``RERANK_PATHS`` best paths and orders them by fragment evidence:
+   fewest bonds without a matched ion, then most matched ions, then most matched intensity (b, a and y ions within
+   20 ppm and, for charge 3, doubly charged b and y).
+
+``program`` runs both on a task file. Sequences use one character per residue: the 19 one-letter codes without ``I`` (``L`` stands for both) and ``m`` for
 oxidised methionine. ``answer_form`` writes them the way the dataset's answers do.
 """
 
@@ -57,6 +61,10 @@ EDGE_PPM = 40e-6
 EDGE_SLACK = 0.005
 EDGE_ERROR_PENALTY = 0.1
 TOP_K = 5
+RERANK_PATHS = 20
+"""Paths the re-ranker orders; its top ``TOP_K`` sets the ``rerank_*`` flags."""
+FRAGMENT_PPM = 20.0
+"""A fragment ion matches a peak within this tolerance in the re-ranker's evidence (Orbitrap readout)."""
 
 _TOKENS = sorted(RESIDUES, key=RESIDUES.get)
 _MASSES = np.array([RESIDUES[t] for t in _TOKENS])
@@ -137,3 +145,38 @@ def sequence(mz: np.ndarray, intensity: np.ndarray, precursor_mz: float, charge:
                     break
         best[j] = [(value, path) for path, value in kept.items()]
     return [path for _, path in best[-1]]
+
+
+def parse_mgf(task_file: bytes) -> tuple[float, int, np.ndarray, np.ndarray]:
+    """Precursor m/z, charge, peak m/z and intensities of a task file (``BEGIN IONS``, ``PEPMASS``, ``CHARGE``, peaks)."""
+    lines = task_file.decode().splitlines()
+    precursor = float(lines[1].split("=")[1])
+    charge = int(lines[2].split("=")[1].rstrip("+"))
+    peaks = np.array([line.split() for line in lines[3:-1]], dtype=float)
+    return precursor, charge, peaks[:, 0], peaks[:, 1]
+
+
+def evidence(seq: str, mz: np.ndarray, intensity: np.ndarray, charge: int) -> tuple[int, int, float]:
+    """(uncovered bonds, -matched ions, -matched intensity) of a sequence: smaller is better."""
+    m = np.array([RESIDUES[c] for c in seq])
+    prefix = np.cumsum(m)[:-1]
+    b = prefix + PROTON
+    y = m.sum() - prefix + H2O + PROTON
+    ions = [b, b - CO, y] + ([(b + PROTON) / 2, (y + PROTON) / 2] if charge == 3 else [])
+    table = np.stack(ions, axis=1)
+    i = np.clip(np.searchsorted(mz, table), 1, len(mz) - 1)
+    near = np.where(np.abs(table - mz[i - 1]) <= np.abs(mz[i] - table), i - 1, i)
+    hit = np.abs(mz[near] - table) <= FRAGMENT_PPM * 1e-6 * table
+    return int((~hit.any(axis=1)).sum()), -int(hit.sum()), -float(intensity[np.unique(near[hit])].sum())
+
+
+def reranked(paths: list[str], mz: np.ndarray, intensity: np.ndarray, charge: int) -> list[str]:
+    """``paths`` ordered by fragment evidence (ties by sequence)."""
+    return sorted(paths, key=lambda p: (evidence(p, mz, intensity, charge), p))
+
+
+def program(task_file: bytes, k: int = RERANK_PATHS) -> tuple[list[str], list[str]]:
+    """The program's ``k`` best paths for a task file, and the same paths re-ranked by fragment evidence."""
+    precursor, charge, mz, intensity = parse_mgf(task_file)
+    paths = sequence(mz, intensity, precursor, charge, k=k)
+    return paths, reranked(paths, mz, intensity, charge)

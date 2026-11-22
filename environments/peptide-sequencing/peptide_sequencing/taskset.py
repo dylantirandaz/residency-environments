@@ -3,7 +3,8 @@
 Verifiable single-turn tasks on ProteomeTools (PRIDE PXD010595 and PXD021013, CC0): one tandem mass spectrum (MS/MS) of
 a chemically synthesised peptide, saved as ``spectrum.mgf``, and the agent gives the peptide's sequence. The tasks are
 frozen in two configs of the dataset: ``tasks``, every spectrum that passes the quality and uniqueness rules and that no
-blind guess solves, and ``hard``, the subset whose key is not among the five answers of a cheap de novo program. A row
+blind guess solves, and ``hard``, the peptides of at least 15 residues whose key is not among the five answers of a
+cheap de novo program nor of the same program's 20 best paths re-ranked by fragment evidence. A row
 holds the file, the exact question and the expected answer, so this module plans nothing.
 
 The answer space is open (any peptide) and the reward is binary: 1 only if the answered sequence equals the synthesised
@@ -62,6 +63,11 @@ class PeptideData(vf.TaskData):
     dp_rank: int
     """Place of the key among the five answers of the cheap de novo program (1 to 5), 0 when absent; always 0 in the
     ``hard`` config."""
+    rerank_rank: int
+    """Place of the key among the top five of the program's 20 best paths re-ranked by fragment evidence, 0 when absent;
+    always 0 in the ``hard`` config."""
+    hard: bool
+    """Whether the task is in the ``hard`` config."""
     memory_risk: bool
     """Whether the peptide lies in the canonical sequence of one of the 50 most-studied human proteins."""
     runner_up_close: bool
@@ -131,8 +137,8 @@ class PeptideConfig(vf.TasksetConfig):
     revision: str | None = DATASET_REVISION
     """Dataset git revision (branch, tag, or commit); defaults to the pinned release."""
     config: Literal["tasks", "hard"] = "tasks"
-    """``tasks`` holds every unique, unguessable spectrum; ``hard`` only those whose key is not among the five answers of
-    the cheap de novo program (same split membership)."""
+    """``tasks`` holds every unique, unguessable spectrum; ``hard`` only the peptides of at least 15 residues that neither
+    the cheap de novo program nor its re-ranker solves at top-5 (same split membership and rank)."""
     split: Literal["train", "validation", "test"] = "test"
     """Split by groups of peptides that share 7 residues, so no group is in two splits."""
 
@@ -173,6 +179,8 @@ class PeptideTaskset(vf.Taskset[PeptideTask, PeptideConfig]):
                 oxidised=row["oxidised"],
                 pool_type=row["pool_type"],
                 dp_rank=row["dp_rank"],
+                rerank_rank=row["rerank_rank"],
+                hard=row["hard"],
                 memory_risk=row["memory_risk"],
                 runner_up_close=row["runner_up_close"],
             )

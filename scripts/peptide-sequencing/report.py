@@ -7,9 +7,9 @@
     uv run scripts/peptide-sequencing/report.py ~/outputs/peptide-sequencing--<model>--<harness>--<id> [...]
 
 For each run directory (one containing ``traces.jsonl``) it prints the run as a whole (in bold) and, when they occur,
-the tasks by the place of the key among the five answers of the cheap de novo program (``dp_rank`` of the dataset):
-``program top-1`` (rank 1), ``program top-5`` (ranks 2 to 5) and ``program misses`` (rank 0, the rows of the ``hard``
-config). A row gives the tasks, peptides (``case_id``) and finished rollouts, the pass rate (the chance one rollout
+the tasks by what the two cheap filter programs of the dataset find: ``program top-1`` (``dp_rank`` 1), ``program
+top-5`` (ranks 2 to 5), ``re-ranker top-5 only`` (``dp_rank`` 0, ``rerank_rank`` 1 to 5), ``both miss, short`` (both 0,
+peptide shorter than the ``hard`` cutoff) and ``hard`` (the rows of the ``hard`` config). A row gives the tasks, peptides (``case_id``) and finished rollouts, the pass rate (the chance one rollout
 passes) with a 95% interval, and three observability columns that never enter the reward: the share of replies with
 the key's length, the mean residue identity (the share of positions equal to the key, 0 when the length differs) and
 the share whose mass fits the precursor within 20 ppm, then the share of replies that could be parsed and the number
@@ -43,9 +43,11 @@ from collections import defaultdict
 from pathlib import Path
 
 TIERS = (
-    ("program top-1", lambda rank: rank == 1),
-    ("program top-5", lambda rank: 2 <= rank <= 5),
-    ("program misses", lambda rank: rank == 0),
+    ("program top-1", lambda d: d["dp_rank"] == 1),
+    ("program top-5", lambda d: 2 <= d["dp_rank"] <= 5),
+    ("re-ranker top-5 only", lambda d: d["dp_rank"] == 0 and d.get("rerank_rank", 0) > 0),
+    ("both miss, short", lambda d: d["dp_rank"] == 0 and d.get("rerank_rank", 0) == 0 and not d.get("hard", False)),
+    ("hard", lambda d: d.get("hard", False)),
 )
 
 
@@ -169,7 +171,7 @@ def table(header: list[str], rows: list[list[str]]) -> str:
 
 
 def in_tier(entry: dict, test) -> bool:
-    return test(entry["data"]["dp_rank"])
+    return test(entry["data"])
 
 
 def paired(base: dict[str, dict], run: dict[str, dict]) -> str:
