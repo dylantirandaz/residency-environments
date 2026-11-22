@@ -1,0 +1,22 @@
+[project]
+name = "afids-brain-fiducials"
+version = "0.1.0"
+description = "afids-brain-fiducials: place the 32 AFIDs anatomical fiducials in a T1-weighted brain MRI volume (Verifiers v1 taskset on OpenNeuro ds004471 and ds004470, CC BY 4.0; evaluation only)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["afids_brain_fiducials"]
+
+[tool.verifiers.eval]
+num_examples = 69
+rollouts_per_example = 5
