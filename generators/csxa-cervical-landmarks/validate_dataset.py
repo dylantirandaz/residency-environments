@@ -445,7 +445,7 @@ def main() -> int:
             <= BLIND_BAR
             and max(report["floors"]["oracle_all"][str(k)], report["floors"]["oracle_test"][str(k)]) <= ORACLE_BAR
         ]
-        check(not lenient, f"k = {lenient[:1]} meets the round-3 bar, so a `tasks` config should exist")
+        check(not lenient, f"k = {lenient[:1]} meets the threshold bar, so a `tasks` config should exist")
     for s, c in kept.items():
         if c["blind"] >= K:
             expected_reason[s] = "blind"

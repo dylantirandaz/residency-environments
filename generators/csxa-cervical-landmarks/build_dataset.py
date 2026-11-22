@@ -108,7 +108,7 @@ TOLERANCE_MM = {name: 4.0 if name == "C2-CEN" else 3.0 for name in NAMES}
 """3 mm for every corner (about 16% of the vertebral body depth; CSXA publishes no inter-observer error, so this is a
 design choice), 4 mm for the C2 centroid, which is defined by construction from the C2 corners (see below)."""
 K_REQUIRED = {"strict": 23}
-"""Keypoints that must be within tolerance for reward 1: all 23. The round-3 rule allows a more lenient ``tasks``
+"""Keypoints that must be within tolerance for reward 1: all 23. The threshold rule allows a more lenient ``tasks``
 config (at least k of 23) only at a k where blind shapes pass at most ``MAX_BLIND_PASS`` and the two-point oracle at
 most ``MAX_ORACLE_PASS`` of the cases. The oracle passes more than that at every k (about 10% even at 23), so only
 ``strict`` ships; the build recomputes the floors and fails if some k below 23 would meet the bar."""
@@ -818,7 +818,7 @@ def sweep(cases: list[dict], key: str) -> dict[str, float]:
 
 def lenient_k(floors: dict[str, dict[str, float]]) -> int | None:
     """The most lenient k below 23 at which blind shapes pass at most ``MAX_BLIND_PASS`` and the oracle at most
-    ``MAX_ORACLE_PASS``, on the test split and on all cases (the round-3 rule), or None."""
+    ``MAX_ORACLE_PASS``, on the test split and on all cases (the threshold rule), or None."""
     passing = [
         k
         for k in SWEEP_K[:-1]
@@ -928,7 +928,7 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
         "oracle_test": sweep([c for c in cases if c["split"] == "test"], "oracle_n_within"),
     }
     if not limit and lenient_k(floors) is not None:
-        raise RuntimeError(f"k = {lenient_k(floors)} meets the round-3 bar: add a `tasks` config ({floors})")
+        raise RuntimeError(f"k = {lenient_k(floors)} meets the threshold bar: add a `tasks` config ({floors})")
     tasks = []
     for case in cases:
         if case["blind_best_n_within"] >= K_REQUIRED["strict"]:
