@@ -18,6 +18,9 @@ import math
 import re
 from dataclasses import dataclass, field
 
+MAX_ABS_VALUE = 1e300
+"""Largest accepted magnitude: NaN, infinity and JSON integers too large for a float count as malformed."""
+
 POINT_SCALE = 1000.0
 DILATE_MM = 10.0
 """A point within this distance of the projected lesion mask matches it: the mask dilated by 10 mm. PET resolution is
@@ -58,7 +61,7 @@ def parse_points(reply: str) -> list[tuple[float, float]] | None:
     if not isinstance(points, list) or not all(
         isinstance(point, list)
         and len(point) == 2
-        and all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in point)
+        and all(isinstance(c, (int, float)) and not isinstance(c, bool) and abs(c) < MAX_ABS_VALUE for c in point)
         for point in points
     ):
         return None

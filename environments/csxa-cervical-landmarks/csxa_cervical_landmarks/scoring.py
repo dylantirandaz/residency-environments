@@ -21,6 +21,9 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+MAX_ABS_VALUE = 1e300
+"""Largest accepted magnitude: NaN, infinity and JSON integers too large for a float count as malformed."""
+
 LEVELS = ("C3", "C4", "C5", "C6", "C7")
 CORNERS = ("TL", "TR", "BL", "BR")
 NAMES = ("C2-BL", "C2-BR", "C2-CEN") + tuple(f"{level}-{corner}" for level in LEVELS for corner in CORNERS)
@@ -62,7 +65,7 @@ def answer_tail(reply: str) -> str | None:
 def _point(value: object) -> tuple[float, float] | None:
     if not isinstance(value, list) or isinstance(value, _Pairs) or len(value) != 2:
         return None
-    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in value):
+    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and abs(c) < MAX_ABS_VALUE for c in value):
         return None
     return float(value[0]), float(value[1])
 

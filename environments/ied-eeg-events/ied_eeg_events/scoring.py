@@ -15,10 +15,12 @@ Anything that cannot be read unambiguously scores 0 under both rules.
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import dataclass, field
 from typing import Literal
+
+MAX_ABS_VALUE = 1e300
+"""Largest accepted magnitude: NaN, infinity and JSON integers too large for a float count as malformed."""
 
 Rule = Literal["tasks", "strict"]
 RULES: tuple[Rule, ...] = ("tasks", "strict")
@@ -75,7 +77,7 @@ def parse_times(reply: str) -> list[float] | None:
     except ValueError:
         return None
     if not isinstance(times, list) or not all(
-        isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) for t in times
+        isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t) < MAX_ABS_VALUE for t in times
     ):
         return None
     return [float(t) for t in times]

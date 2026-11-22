@@ -22,6 +22,9 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+MAX_ABS_VALUE = 1e300
+"""Largest accepted magnitude: NaN, infinity and JSON integers too large for a float count as malformed."""
+
 SKELETAL = ("S", "N", "Or", "Po", "Co", "Ar", "R", "Go", "Me", "Gn", "Pog", "B", "A", "ANS", "PNS")
 DENTAL = ("UIT", "UIA", "LIT", "LIA", "UPM", "LPM", "UMT", "LMT")
 SOFT_TISSUE = ("N'", "Pn", "Sn", "Ls", "Li", "Pog'")
@@ -63,7 +66,7 @@ def answer_tail(reply: str) -> str | None:
 def _point(value: object) -> tuple[float, float] | None:
     if not isinstance(value, list) or isinstance(value, _Pairs) or len(value) != 2:
         return None
-    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in value):
+    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and abs(c) < MAX_ABS_VALUE for c in value):
         return None
     return float(value[0]), float(value[1])
 

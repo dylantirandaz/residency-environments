@@ -21,6 +21,9 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+MAX_ABS_VALUE = 1e300
+"""Largest accepted magnitude: NaN, infinity and JSON integers too large for a float count as malformed."""
+
 FIDUCIALS = (
     "AC", "PC", "ICS", "PMJ", "SIPF", "RSLMS", "LSLMS", "RILMS", "LILMS", "CUL", "IMS", "RMB", "LMB", "PG", "RLVAC",
     "LLVAC", "RLVPC", "LLVPC", "GENU", "SPLE", "RALTH", "LALTH", "RSAMTH", "LSAMTH", "RIAMTH", "LIAMTH", "RIGO", "LIGO",
@@ -65,7 +68,7 @@ def answer_tail(reply: str) -> str | None:
 def _point(value: object) -> tuple[float, float, float] | None:
     if not isinstance(value, list) or isinstance(value, _Pairs) or len(value) != 3:
         return None
-    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in value):
+    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) and abs(c) < MAX_ABS_VALUE for c in value):
         return None
     return float(value[0]), float(value[1]), float(value[2])
 
