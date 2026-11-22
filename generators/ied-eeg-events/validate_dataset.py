@@ -321,12 +321,15 @@ def blind(w: dict, others: list[dict]) -> dict[str, list[bool]]:
     rng = random.Random(f"{SEED}:uniform:{w['patient']}:{w['start']}")
     uniform = [sorted(round(rng.uniform(EDGE, WIN_S - EDGE), 3) for _ in range(n)) for _ in range(5)]
     prior = common_positions(positions, n)
+    prior_extra = common_positions(positions, n + max(1, n // MARKS_PER_EXTRA))
+    shifts = (0.0, -0.4, -0.2, 0.2, 0.4)
     guesses = {
         "spaced_quantile_count": [even(c) for c in qcounts],
         "spaced_true_count": [even(n, p) for p in PHASES],
         "uniform_true_count": uniform,
         "position_prior": [common_positions(positions, c) for c in qcounts],
-        "position_prior_true_count": [[round(t + d, 3) for t in prior] for d in (0.0, -0.4, -0.2, 0.2, 0.4)],
+        "position_prior_true_count": [[round(t + d, 3) for t in prior] for d in shifts],
+        "position_prior_true_count_plus_allowance": [[round(t + d, 3) for t in prior_extra] for d in shifts],
     }
     return {
         f"{name}/{rule}": [ok(g, w["key"], rule) for g in lists]
@@ -449,10 +452,13 @@ def expected(work: Path, metas: list[dict]) -> dict:
         placed.append(r)
         print(f"placed {meta['patient']}: {len(full)} windows", flush=True)
     capped = [w for r in placed for w in r["capped"]]
-    kept = []
+    kept, guessable = [], []
     for w in capped:
         w["blind"] = blind(w, [o for o in capped if o["patient"] != w["patient"]])
-        if not any(any(v) for v in w["blind"].values()):
+        passed_by = ["/".join(reversed(key.rsplit("/", 1))) for key, hits in w["blind"].items() if any(hits)]
+        if passed_by:
+            guessable.append((f"{w['patient']}/{w['start']:04d}", sorted(passed_by)))
+        else:
             kept.append(w)
     split_of = split_patients(dict(Counter(w["patient"] for w in kept)))
     by_id = {m["patient"]: m for m in metas}
@@ -482,6 +488,7 @@ def expected(work: Path, metas: list[dict]) -> dict:
         "plain": plain,
         "placed": sum(len(r["full"]) for r in placed),
         "capped": len(capped),
+        "guessable": sorted(guessable),
         "tally": tally,
         "split_of": split_of,
         "tuned": tuned,
@@ -679,6 +686,12 @@ def main() -> int:
     problems.check(funnel["placed"] == facts["placed"], "report", "placed window count differs")
     problems.check(funnel["placed_source_rules_only"] == facts["plain"], "report", "source-rule placement differs")
     problems.check(funnel["capped"] == facts["capped"], "report", "capped window count differs")
+    stored_guessable = sorted((g["source_id"], sorted(g["passed_by"])) for g in report.get("guessable", []))
+    problems.check(
+        funnel["guessable"] == len(facts["guessable"]) and stored_guessable == facts["guessable"],
+        "report",
+        "guessable windows differ from the blind policies",
+    )
     tally = {k: facts["tally"].get(k, 0) for k in funnel["first_failure"]}
     problems.check(funnel["first_failure"] == tally, "report", "first-failure counts differ")
     for (d, rule), (threshold, hits) in facts["tuned"].items():

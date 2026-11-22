@@ -11,9 +11,10 @@
 
     uv run generators/ied-eeg-events/mutation_test.py --work-dir ~/ied-eeg-events
 
-A validator that passes everything proves nothing, so this plants eighteen faults: seventeen in ``<work-dir>/mutant``
+A validator that passes everything proves nothing, so this plants nineteen faults: eighteen in ``<work-dir>/mutant``
 (a copy of the built dataset whose test split is altered) and one in a copy of the environment's scorer whose ``strict``
-rule is put back to an exact match (no unpaired time allowed). It runs ``validate_dataset.py`` on the mutant dataset
+rule is put back to an exact match (no unpaired time allowed). One dataset fault is the window that a guess filter
+without its newest policy (told the count plus the ``strict`` allowance, at the most frequent positions) would keep. It runs ``validate_dataset.py`` on the mutant dataset
 with the mutant scorer, without the spot check, and exits non-zero unless the validator reports each fault. Every
 dataset fault sits on its own task and must be reported with that task's id (or source id), so one fault cannot be
 credited for another; the scorer fault must be reported as a misjudged extra time under ``strict``.
@@ -155,6 +156,44 @@ def plant(rows: list[dict]) -> list[tuple[str, str]]:
     return faults
 
 
+NEW_POLICY = "position_prior_true_count_plus_allowance"
+
+
+def guess_filter_without_new_policy(rows: list[dict], report: dict, work: Path) -> tuple[str, str]:
+    """Add the window that only the newest blind policy drops, as a build whose guess filter lacks that policy would
+    keep it: its key, its samples from the stage and its seeded task id. The validator must reject it as a window the
+    rules do not allow."""
+    only_new = [g for g in report["guessable"] if {p.split("/", 1)[1] for p in g["passed_by"]} == {NEW_POLICY}]
+    if not only_new:
+        raise SystemExit(f"no window is dropped by {NEW_POLICY} alone; update mutation_test.py")
+    window = only_new[0]
+    patient, start = window["source_id"].split("/")
+    x = np.load(work / "stage" / f"{patient}.npy", mmap_mode="r")[:, int(start) * 500 : (int(start) + 60) * 500]
+    buffer = io.BytesIO()
+    np.save(buffer, np.ascontiguousarray(x))
+    row = dict(max(rows, key=lambda r: r["task_id"]))
+    row.update(
+        task_id=hashlib.sha1(f"ied-eeg-events-v1:{window['source_id']}".encode()).hexdigest()[:12],
+        source_id=window["source_id"],
+        group_id=patient,
+        case_id=patient,
+        answer=json.dumps(window["marks"]),
+        ied_times_s=window["marks"],
+        n_ied=len(window["marks"]),
+        window_start_s=float(start),
+        task_file=buffer.getvalue(),
+        rank=len(rows),
+    )
+    rows.append(row)
+    return (
+        f"guess filter without {NEW_POLICY}: {window['source_id']} kept",
+        re.escape(row["task_id"])
+        + ": source_id "
+        + re.escape(window["source_id"])
+        + " is not a window the rules allow",
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--work-dir", default="~/ied-eeg-events")
@@ -175,6 +214,7 @@ def main() -> int:
     target = Dataset.from_parquet(sorted(str(f) for f in (source / "tasks").glob(f"{args.split}-*.parquet")))
     rows = target.to_list()
     faults = plant(rows)
+    faults.append(guess_filter_without_new_policy(rows, json.loads((source / "build_report.json").read_text()), work))
     scorer = mutant / "scoring_exact_strict.py"
     faults.append(exact_match_scorer(scorer))
     Dataset.from_list(rows, features=target.features).to_parquet(

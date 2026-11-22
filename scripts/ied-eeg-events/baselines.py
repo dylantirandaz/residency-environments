@@ -17,6 +17,8 @@ mark paired within 0.2 s and at most max(1, k // 4) unpaired times for k marks):
 - told the true count, even spacing at five phases;
 - the most frequent mark positions of the train split (0.4 s bins), at the five percentile counts;
 - told the true count, the most frequent train positions, then the same list shifted by -0.4, -0.2, +0.2, +0.4 s;
+- told the true count, the most frequent train positions for the count plus the ``strict`` allowance of
+  max(1, k // 4) unpaired times, with the same shifts;
 - told the true count, uniform random lists (pass@1 is the mean over 2,000 draws per task; pass@5 the chance that one
   of five draws passes);
 - uniform random lists at the train median count, not told the count (same estimate).
@@ -140,6 +142,9 @@ def main() -> int:
     def record(name: str, rule: str, k: str, per_task: dict[str, float]) -> None:
         results.setdefault(name, {}).setdefault(rule, {})[k] = summarise(rows, per_task)
 
+    def allowance(n: int) -> int:
+        return max(1, n // build.STRICT_MARKS_PER_EXTRA)
+
     rng = random.Random(SEED)
     for rule in RULES:
         fixed = {
@@ -149,8 +154,11 @@ def main() -> int:
                 build.position_prior(train_positions, c) for c in quantile_counts
             ],
             "train position prior, told the count": lambda r: [
-                [round(t + d, 3) for t in build.position_prior(train_positions, r["n_ied"])]
-                for d in (0.0, -0.4, -0.2, 0.2, 0.4)
+                [round(t + d, 3) for t in build.position_prior(train_positions, r["n_ied"])] for d in build.SHIFTS
+            ],
+            "train position prior, told the count plus the allowance": lambda r: [
+                [round(t + d, 3) for t in build.position_prior(train_positions, r["n_ied"] + allowance(r["n_ied"]))]
+                for d in build.SHIFTS
             ],
         }
         for name, guesses in fixed.items():

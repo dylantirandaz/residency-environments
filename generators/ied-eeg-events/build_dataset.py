@@ -139,6 +139,7 @@ RULES_SCORED = ("tasks", "strict")
 QUANTILES = (50, 30, 70, 10, 90)  # the first guess of a five-guess policy is the median
 PRIOR_BINS = 150
 PHASES = (0.1, 0.3, 0.5, 0.7, 0.9)
+SHIFTS = (0.0, -0.4, -0.2, 0.2, 0.4)  # the position-prior lists: as found, then shifted by these seconds
 DETECTORS = ("amplitude", "line_length", "spike_detector")
 DETECTOR_BAND_HZ = (3.0, 45.0)
 DETECTOR_GAP_S = 0.5
@@ -648,6 +649,7 @@ BLIND = (
     "uniform_true_count",
     "position_prior",
     "position_prior_true_count",
+    "position_prior_true_count_plus_allowance",
 )
 
 
@@ -668,18 +670,22 @@ def blind_lists(window: dict, counts: list[int], positions: list[float]) -> dict
     - uniform_true_count: told the count, five seeded uniform lists;
     - position_prior: the most frequent mark positions, at the five percentile counts;
     - position_prior_true_count: told the count, the most frequent positions, then four lists each shifted by
-      -0.4, -0.2, +0.2 and +0.4 s."""
+      -0.4, -0.2, +0.2 and +0.4 s;
+    - position_prior_true_count_plus_allowance: told the count, the most frequent positions for the count plus the
+      strict rule's allowance of unpaired times (max(1, n // 4)), then the same four shifts."""
     n = len(window["marks"])
     quantile_counts = [max(1, round(float(np.percentile(counts, q)))) for q in QUANTILES]
     rng = random.Random(f"{SEED}:uniform:{window['patient']}:{window['start']}")
     uniform = [sorted(round(rng.uniform(EDGE_S, WINDOW_S - EDGE_S), 3) for _ in range(n)) for _ in range(5)]
     prior = position_prior(positions, n)
+    prior_extra = position_prior(positions, n + max(1, n // STRICT_MARKS_PER_EXTRA))
     return {
         "spaced_quantile_count": [spaced(c) for c in quantile_counts],
         "spaced_true_count": [spaced(n, phase) for phase in PHASES],
         "uniform_true_count": uniform,
         "position_prior": [position_prior(positions, c) for c in quantile_counts],
-        "position_prior_true_count": [[round(t + d, 3) for t in prior] for d in (0.0, -0.4, -0.2, 0.2, 0.4)],
+        "position_prior_true_count": [[round(t + d, 3) for t in prior] for d in SHIFTS],
+        "position_prior_true_count_plus_allowance": [[round(t + d, 3) for t in prior_extra] for d in SHIFTS],
     }
 
 
@@ -822,18 +828,23 @@ def select(work: Path, patients: list[dict], workers: int) -> dict:
         capped += cap([w for w in placed if w["patient"] == pid], pid)
 
     blind_hits = {rule: {name: {"pass1": 0, "pass5": 0} for name in BLIND} for rule in RULES_SCORED}
-    kept = []
+    kept, guessable = [], []
     for w in capped:
         others = [o for o in capped if o["patient"] != w["patient"]]
         guesses = blind_lists(w, [len(o["marks"]) for o in others], [t for o in others for t in o["marks"]])
-        guessed = False
+        passed_by = []
         for rule in RULES_SCORED:
             for name, lists in guesses.items():
                 hits = [passes(g, w["marks"], rule) for g in lists]
                 blind_hits[rule][name]["pass1"] += hits[0]
                 blind_hits[rule][name]["pass5"] += any(hits)
-                guessed = guessed or any(hits)
-        if not guessed:
+                if any(hits):
+                    passed_by.append(f"{rule}/{name}")
+        if passed_by:
+            guessable.append(
+                {"source_id": f"{w['patient']}/{w['start']:04d}", "marks": w["marks"], "passed_by": passed_by}
+            )
+        else:
             kept.append(w)
 
     windows_per_patient = Counter(w["patient"] for w in kept)
@@ -872,6 +883,7 @@ def select(work: Path, patients: list[dict], workers: int) -> dict:
         "tasks": kept,
         "funnel": funnel,
         "blind_hits": blind_hits,
+        "guessable": guessable,
         "tuned": tuned,
         "split_of": split_of,
         "placements": {
@@ -1043,6 +1055,7 @@ def settings() -> dict:
             "quantiles": list(QUANTILES),
             "phases": list(PHASES),
             "prior_bins": PRIOR_BINS,
+            "prior_shifts_s": list(SHIFTS),
         },
         "detectors": {"band_hz": list(DETECTOR_BAND_HZ), "gap_s": DETECTOR_GAP_S, "thresholds": list(THRESHOLDS)},
         "split_shares": SPLIT_SHARES,
@@ -1084,6 +1097,7 @@ def assemble(work: Path, out: Path, article: dict, entries: list[dict], workers:
         "funnel": chosen["funnel"],
         "rule_order": list(RULES),
         "blind_hits": chosen["blind_hits"],
+        "guessable": chosen["guessable"],
         "detectors": chosen["tuned"],
         "split_membership": {s: sorted(p for p, x in chosen["split_of"].items() if x == s) for s in SPLITS},
         "patients": {
@@ -1226,7 +1240,8 @@ A window is dropped if a blind policy passes it under either rule at pass@1 or w
 policy learns only from other patients' windows: even spacing at the 50th, 30th, 70th, 10th and 90th percentile mark
 count; told the true count, even spacing at five phases; told the true count, five seeded uniform lists; the most
 frequent mark positions (0.4 s bins) at the five percentile counts; told the true count, the most frequent positions
-and the same list shifted by -0.4, -0.2, +0.2 and +0.4 s. $blind_line
+and the same list shifted by -0.4, -0.2, +0.2 and +0.4 s; told the true count, the most frequent positions for the
+count plus the `strict` allowance of max(1, floor(k / 4)) unpaired times, with the same shifts. $blind_line $guessable_line
 
 ## Cheap-detector flags
 
@@ -1298,8 +1313,8 @@ $baselines
   fixed: an automatic measure over all marks puts it on the first complex in about half and on the largest in about
   half of the single-mark bursts, so the prompt names no convention.
 - Mark positions are close to uniform over the window but not exactly: the first 6 s hold about 16% of the marks.
-  Blind policies built on the most frequent positions pass no test task and no window of another patient; the
-  in-sample train position prior passes one train window.
+  Blind policies built on the most frequent positions of other patients pass no kept window (the guess filter drops
+  the one they pass); the in-sample train position prior passes one train window under `tasks`.
 - Which polygraphic row is ECG and which EMG is unknown.
 - No full model evaluation has been run; three pilot runs covered 12 test tasks.
 
@@ -1430,6 +1445,12 @@ def dataset_card(report: dict, baselines: dict | None, out: Path) -> str:
         + "."
         for rule, hits in report["blind_hits"].items()
     )
+    dropped = report["guessable"]
+    guessable_line = (
+        "Dropped: " + "; ".join(f"`{g['source_id']}` ({', '.join(g['passed_by'])})" for g in dropped) + "."
+        if dropped
+        else "No window was dropped."
+    )
     provenance = report["provenance"]
     totals = {k: sum(v[k] for v in splits.values()) for k in ("tasks", "patients")}
     return CARD.substitute(
@@ -1446,6 +1467,7 @@ def dataset_card(report: dict, baselines: dict | None, out: Path) -> str:
         max_ied=MAX_IED,
         cap=CAP_PER_PATIENT,
         blind_line=blind_line,
+        guessable_line=guessable_line,
         detector_table=detector_table,
         grid_table=grid_table,
         funnel_table=funnel_table,
