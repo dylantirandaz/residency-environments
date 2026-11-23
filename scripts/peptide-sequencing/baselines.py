@@ -21,8 +21,10 @@ environment's scorer:
   down by peptide type and length;
 - held out of the ``hard`` filter: the same program's 50 best paths re-ranked the same way, top-1 and top-5, run on
   every task of at least 12 residues that both filter programs miss (so on ``hard`` at every cutoff of the sweep);
-- the sweep of the ``hard`` length cutoff L from 12 to 18: per L, the ``hard`` tasks per split, both filters' top-5
-  pass rates on the test tasks of at least L residues and the held-out program's rates on ``hard`` at that L.
+- the sweep of the ``hard`` length cutoff L from 12 to 18: per L, the plain ``hard`` tasks per split, both filters'
+  top-5 pass rates on the test tasks of at least L residues and the held-out program's rates on plain ``hard`` at that L;
+- every policy above on the rows of the ``hard`` config, in total and per kind (plain, sparse, co-isolated); the
+  programs run on each variant row's own file.
 
     uv run scripts/peptide-sequencing/baselines.py --dataset ~/peptide-sequencing/dataset \\
         --json baselines.json --markdown baselines.md
@@ -166,9 +168,15 @@ def main() -> int:
     root = Path(args.dataset).expanduser()
     started = time.time()
     rows = load(root, "tasks")
-    hard_ids = {r["task_id"] for r in load(root, "hard")}
+    hard_rows = load(root, "hard")
+    hard_ids = {r["task_id"] for r in hard_rows if r["variant"] == "none"}
+    variants = [r for r in hard_rows if r["variant"] != "none"]
     min_length = json.loads((root / "build_report.json").read_text())["settings"]["hard_min_length"]
-    print(f"{len(rows)} tasks, {len(hard_ids)} hard, cutoff {min_length} ({time.time() - started:.0f}s)", flush=True)
+    print(
+        f"{len(rows)} tasks, {len(hard_ids)} plain hard, {len(variants)} variant rows, cutoff {min_length} "
+        f"({time.time() - started:.0f}s)",
+        flush=True,
+    )
 
     train = [r for r in rows if r["split"] == "train"]
     bins: dict[tuple, list[dict]] = defaultdict(list)
@@ -188,7 +196,10 @@ def main() -> int:
             if (r["length"] >= min(SWEEP) and not dp5[k] and not rr5[k]) or r["task_id"] in hard_ids
         ]
         held = dict(zip(unsolved, pool.map(held_out_answers, [rows[k]["task_file"] for k in unsolved], chunksize=16)))
-    print(f"held-out program run on {len(unsolved)} unsolved long tasks ({time.time() - started:.0f}s)", flush=True)
+        print(f"held-out program run on {len(unsolved)} unsolved long tasks ({time.time() - started:.0f}s)", flush=True)
+        variant_programs = list(pool.map(program_answers, [r["task_file"] for r in variants], chunksize=16))
+        variant_held = list(pool.map(held_out_answers, [r["task_file"] for r in variants], chunksize=16))
+    print(f"all three programs run on {len(variants)} variant rows ({time.time() - started:.0f}s)", flush=True)
 
     names = [
         "mass-bin prior, told the length (pass@1)",
@@ -208,7 +219,9 @@ def main() -> int:
     outcomes: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     clusters: dict[str, list[str]] = defaultdict(list)
     disagreements = Counter()
-    for k, (r, (top5, reranked)) in enumerate(zip(rows, programs)):
+    held |= {len(rows) + j: h for j, h in enumerate(variant_held)}
+    for k, (r, (top5, reranked)) in enumerate(zip([*rows, *variants], [*programs, *variant_programs])):
+        variant = r.get("variant", "none")
         precursor_mass = (r["precursor_mz"] - scoring.PROTON) * r["charge"]
         same_bin = [
             o
@@ -230,7 +243,10 @@ def main() -> int:
         hard = r["length"] >= min_length and dp_rank == 0 and rerank_rank == 0
         disagreements["dp_rank"] += dp_rank != r["dp_rank"]
         disagreements["rerank_rank"] += rerank_rank != r["rerank_rank"]
-        disagreements["hard"] += hard != (r["task_id"] in hard_ids)
+        if variant == "none":
+            disagreements["hard"] += hard != (r["task_id"] in hard_ids)
+        else:
+            disagreements["variant solved by a filter"] += dp_rank > 0 or rerank_rank > 0
         values = [
             passes_any(prior[:1], r),
             passes_any(prior[:5], r),
@@ -244,10 +260,12 @@ def main() -> int:
             float(rerank_rank == 1),
             float(rerank_rank > 0),
         ]
-        scopes = ["all", r["split"]]
-        if r["task_id"] in hard_ids:
+        scopes = ["all", r["split"]] if variant == "none" else []
+        if r["task_id"] in hard_ids or variant != "none":
             values += [passes_any(held[k][:1], r), passes_any(held[k][:5], r)]
-            scopes += ["hard all", f"hard {r['split']}"]
+            scopes += ["hard all", f"hard {r['split']}", f"hard all|{variant}", f"hard test|{variant}"][
+                : 4 if r["split"] == "test" else 3
+            ]
         length_bin = next(f"{a}-{b}" for a, b in LENGTH_BINS if a <= r["length"] <= b)
         for scope in scopes:
             for name, value in zip(names, values if scope.startswith("hard") else values[:11]):
@@ -259,7 +277,7 @@ def main() -> int:
                         outcomes[f"{scope}|{group}"][name].append(value)
                     clusters[f"{scope}|{group}"].append(r["case_id"])
         for n in SWEEP:
-            if r["length"] < n:
+            if r["length"] < n or variant != "none":
                 continue
             if r["split"] == "test":
                 outcomes[f"sweep {n} test"]["dp5"].append(values[8])
@@ -302,6 +320,18 @@ def main() -> int:
         ],
     )
 
+    kinds = ("none", "sparse", "coisolated")
+    kind_scopes = [f"hard {s}|{k}" for k in kinds for s in ("test", "all")]
+    kind_table = table(
+        ["policy"]
+        + [
+            f"{k.replace('none', 'plain')} {s.replace('all', 'all splits')} ({results.get(f'hard {s}|{k}', {}).get(names[0], {'n': 0})['n']:,})"
+            for k in kinds
+            for s in ("test", "all")
+        ],
+        [[n] + [percent(results[s][n]) if s in results else "n/a" for s in kind_scopes] for n in names],
+    )
+
     def count(scope: str) -> int:
         return results[scope]["held5"]["n"] if scope in results else 0
 
@@ -324,14 +354,20 @@ def main() -> int:
         + ["held out pass@5, hard test", "held out pass@5, hard all"],
         sweep_rows,
     )
+    kind_note = (
+        "The `hard` config by kind of row: plain long spectra, sparse spectra (the source task's most intense peaks) "
+        "and co-isolated spectra (the source task summed with another peptide's spectrum). All three programs run on "
+        "each row's own file."
+    )
     note = (
         "Pass rates under the environment's scorer, with 95% intervals clustered by `case_id`. The two prior "
         "policies use train tasks only (train tasks are judged against other groups), and the build drops every task "
         "the length-and-mass-bin prior or a sorted composition passes, so those rows read 0 by construction. The "
         "random-order rows are exact expectations for a guesser told the residues. The `hard` config holds the tasks "
-        f"of at least {min_length} residues that both filter programs miss at top-5, so their rows read 0 there. The "
-        "held-out program (50 paths re-ranked) is not part of the filter; it was run only on the long tasks both "
-        "filters miss, so it reads `not run` on the full splits."
+        f"of at least {min_length} residues and the sparse and co-isolated rows that both filter programs miss at "
+        "top-5, so their rows read 0 there. The held-out program (50 paths re-ranked) is not part of the filter; it "
+        "was run only on the long tasks both filters miss and on the variant rows, so it reads `not run` on the full "
+        "splits."
     )
     sweep_note = (
         "The `hard` cutoff L. Each row counts the tasks of at least L residues that both filter programs miss at "
@@ -347,13 +383,19 @@ def main() -> int:
         + sweep_note
         + "\n\n"
         + sweep_table
+        + "\n\n"
+        + kind_note
+        + "\n\n"
+        + kind_table
         + "\n\nThe filter programs by peptide type and length:\n\n"
         + group_table
     )
     payload = {
         "dataset": str(root),
         "tasks": len(rows),
-        "hard": len(hard_ids),
+        "hard": len(hard_rows),
+        "hard_plain": len(hard_ids),
+        "hard_by_variant": dict(Counter(r["variant"] for r in hard_rows)),
         "hard_min_length": min_length,
         "held_out_runs": len(unsolved),
         "flag_disagreements": dict(disagreements),
@@ -363,6 +405,7 @@ def main() -> int:
     Path(args.json).write_text(json.dumps(payload, indent=1))
     Path(args.markdown).write_text("# peptide-sequencing baselines\n\n" + markdown + "\n")
     print(main_table)
+    print(kind_table)
     print(sweep_table)
     print(f"done in {time.time() - started:.0f}s")
     return 0

@@ -42,6 +42,7 @@ import hashlib
 import itertools
 import json
 import math
+import multiprocessing
 import platform
 import re
 import shutil
@@ -201,6 +202,31 @@ BLIND_GUESSES = 5
 CLOSE_INTENSITY = 0.95
 """``runner_up_close`` marks tasks whose runner-up matches at least as many ions, leaves no more bonds uncovered and
 matches at least this share of the key's matched intensity: the key wins on intensity alone, by under 5%."""
+VARIANT_KINDS = ("sparse", "coisolated")
+VARIANT_SWEEP = tuple(range(10, 16))
+"""Minimum source lengths tried for the variant rows of ``hard``. The build uses the largest that leaves at least
+``VARIANT_TEST_TARGET`` variant test rows (``counts.variants.by_min_length`` in ``build_report.json``)."""
+VARIANT_TEST_TARGET = 1000
+SPARSE_PERCENTILES = (10, 25)
+SPARSE_PEAKS = (47, 84)
+"""A sparse row keeps the N most intense peaks of its source task, N drawn per row from this range: the 10th to 25th
+percentile of the peak counts of the source's spectra (``peak_census.json`` in the stage, ``--peak-census``)."""
+ISOLATION_MZ = 1.0
+"""A co-isolated partner's precursor m/z lies in the window from this far below the target's (inclusive) to this far
+above it (exclusive). The copy records no isolation window; 2 m/z wide is a common Orbitrap setting."""
+PARTNER_RATIO = (0.3, 1.0)
+"""The partner's peaks are scaled to this share of the target's total ion current, drawn per row."""
+PARTNER_MIN_PPM = 10.0
+"""The partner's neutral mass differs from the target's by more than this."""
+PARTNER_ATTEMPTS = 3
+"""Partners tried per co-isolated row, in seeded order; the first that passes the variant rules is used."""
+MERGE_PPM = FRAGMENT_PPM
+"""Peaks of the target and the partner closer than this merge into one: summed intensity, the stronger one's m/z."""
+STRICT_PATHS = 50
+"""De novo paths (besides the local replacements) a variant's key must beat strictly, and the held-out script's width."""
+VARIANT_BATCH = 4000
+WORKER_CONTEXT = multiprocessing.get_context("forkserver")
+"""Workers start from a small server process, not as copies of the assembling process and its task files."""
 SHARD_BYTES = 400 * 1024**2
 """Largest task-file payload per parquet shard."""
 TASK_FILE_NAME = "spectrum.mgf"
@@ -213,6 +239,12 @@ QUESTION = (
     "C-terminus; I and L count as the same residue.\n\n"
     'End your reply with a line of the form "Answer: PEPTIDESEQ".'
 )
+HARD_QUESTION = QUESTION.replace(
+    "\n\n",
+    " The spectrum may have few peaks, or may also hold fragment ions of a second peptide isolated together with this "
+    "one; the answer is the peptide with the precursor m/z and charge given in the file.\n\n",
+)
+"""The prompt of every ``hard`` row (plain, sparse and co-isolated alike)."""
 
 NH3 = 17.0265491015
 H_ATOM = 1.00782503207
@@ -702,6 +734,53 @@ def stage_all(work: Path, indices: list[int], row_groups: int | None, workers: i
     return [summaries[i] for i in indices]
 
 
+def census_file(work: Path, index: int) -> dict:
+    """Peak counts of one source file's spectra that pass the pool, charge, modification and length rules."""
+    path, size, sha256 = SOURCE_FILES[index]
+    local = work / "downloads" / Path(path).name
+    download(HF_BASE + path, local, sha256, size)
+    parquet = pq.ParquetFile(local)
+    peaks: Counter = Counter()
+    for g in range(parquet.metadata.num_row_groups):
+        table = parquet.read_row_group(
+            g, columns=["experiment_name", "modified_sequence", "precursor_charge", "mz_array"]
+        )
+        offsets = table.column("mz_array").combine_chunks().offsets.to_numpy()
+        meta = table.drop_columns(["mz_array"]).to_pydict()
+        for r in range(table.num_rows):
+            seq = tokens_of(meta["modified_sequence"][r])
+            if (
+                meta["experiment_name"][r] in POOLS
+                and meta["precursor_charge"][r] in CHARGES
+                and seq is not None
+                and MIN_LENGTH <= len(seq) <= MAX_LENGTH
+            ):
+                peaks[int(offsets[r + 1] - offsets[r])] += 1
+    local.unlink()
+    return {"file": path, "sha256": sha256, "peaks": {str(k): v for k, v in sorted(peaks.items())}}
+
+
+def peak_census(work: Path) -> dict:
+    """The peak-count distribution of the source (``SPARSE_PEAKS`` comes from it), one file at a time, into the stage."""
+    path = work / "stage" / "peak_census.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    files = [census_file(work, i) for i in range(len(SOURCE_FILES))]
+    total: Counter = Counter()
+    for f in files:
+        total.update({int(k): v for k, v in f["peaks"].items()})
+    counts = np.repeat(np.array(sorted(total)), [total[k] for k in sorted(total)])
+    census = {
+        "population": "rows of the CC0 pools with charge 2 or 3, length 7 to 25 and no modification but M(ox)",
+        "spectra": int(len(counts)),
+        "percentiles": {str(q): int(np.percentile(counts, q, method="lower")) for q in (5, 10, 25, 50, 75, 90)},
+        "files": files,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(census, indent=1))
+    return census
+
+
 # --------------------------------------------------------------------------------------
 # Assembly
 # --------------------------------------------------------------------------------------
@@ -823,8 +902,9 @@ def composition_guesses(answer: str) -> set[str]:
     return guesses
 
 
-def guess_policies(rows: list[dict]) -> dict[str, set[str]]:
-    """Task ids each blind policy passes. The mass-bin prior uses train tasks of other groups only."""
+def guess_policies(rows: list[dict], only: list[dict] | None = None) -> dict[str, set[str]]:
+    """Task ids each blind policy passes, among ``only`` (default: ``rows``). The mass-bin prior uses the train rows of
+    ``rows`` in other groups only."""
     train_bins: dict[tuple[int, int], Counter] = defaultdict(Counter)
     train_groups: dict[tuple[int, int, str], Counter] = defaultdict(Counter)
     for r in rows:
@@ -833,7 +913,7 @@ def guess_policies(rows: list[dict]) -> dict[str, set[str]]:
             train_bins[b][normalized(r["answer"])] += 1
             train_groups[(*b, r["group_id"])][normalized(r["answer"])] += 1
     passed = {"mass_bin_prior": set(), "composition": set()}
-    for r in rows:
+    for r in rows if only is None else only:
         b = (r["length"], int(r["precursor_mass"] // MASS_BIN_DA))
         counts = train_bins[b] - train_groups[(*b, r["group_id"])] if r["split"] == "train" else train_bins[b]
         if counts:
@@ -904,7 +984,305 @@ def in_hard(row: dict, min_length: int = HARD_MIN_LENGTH) -> bool:
     return row["length"] >= min_length and row["dp_rank"] == 0 and row["rerank_rank"] == 0
 
 
-def features():
+# --------------------------------------------------------------------------------------
+# Variant rows of ``hard``: sparse and co-isolated spectra
+# --------------------------------------------------------------------------------------
+def seeded_unit(label: str) -> float:
+    """A number in [0, 1) from the build seed and ``label``."""
+    return int(hashlib.sha256(f"{SEED}:{label}".encode()).hexdigest()[:13], 16) / 16**13
+
+
+def variant_kind(case: str) -> str:
+    return VARIANT_KINDS[int(hashlib.sha256(f"{SEED}:variant-kind:{case}".encode()).hexdigest(), 16) % 2]
+
+
+def sparse_peaks(source_task_id: str) -> int:
+    lo, hi = SPARSE_PEAKS
+    return lo + int(seeded_unit(f"sparse-peaks:{source_task_id}") * (hi - lo + 1))
+
+
+def partner_ratio(source_task_id: str) -> float:
+    lo, hi = PARTNER_RATIO
+    return round(lo + (hi - lo) * seeded_unit(f"partner-ratio:{source_task_id}"), 3)
+
+
+def sparse_file(task_file: bytes, n: int) -> bytes | None:
+    """The task file with only its ``n`` most intense peaks (ties: lower m/z first), or None when it has no more."""
+    precursor, charge, mz, intensity = denovo.parse_mgf(task_file)
+    if len(mz) <= n:
+        return None
+    keep = np.sort(np.argsort(-intensity, kind="stable")[:n])
+    return mgf(precursor, charge, mz[keep], intensity[keep])
+
+
+def merge_peaks(mz: np.ndarray, intensity: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Peaks sorted by m/z (stronger first at equal m/z); a peak within ``MERGE_PPM`` of the previous one joins its
+    group. A group keeps its strongest peak's m/z and the summed intensity (added in sorted order)."""
+    order = sorted(range(len(mz)), key=lambda i: (mz[i], -intensity[i]))
+    groups: list[list[float]] = []  # [m/z of the strongest, last m/z, summed intensity, strongest intensity]
+    for i in order:
+        m, v = float(mz[i]), float(intensity[i])
+        if groups and m - groups[-1][1] <= MERGE_PPM * 1e-6 * m:
+            g = groups[-1]
+            g[1], g[2] = m, g[2] + v
+            if v > g[3]:
+                g[0], g[3] = m, v
+        else:
+            groups.append([m, m, v, v])
+    return np.array([g[0] for g in groups]), np.array([g[2] for g in groups])
+
+
+def coisolated_file(target_file: bytes, partner_file: bytes, ratio: float) -> bytes:
+    """The target's peaks plus the partner's, scaled to ``ratio`` of the target's total ion current, merged; the
+    header (precursor m/z and charge) stays the target's."""
+    precursor, charge, mz, intensity = denovo.parse_mgf(target_file)
+    _, _, pmz, pintensity = denovo.parse_mgf(partner_file)
+    scale = ratio * float(np.sum(intensity)) / float(np.sum(pintensity))
+    merged_mz, merged_intensity = merge_peaks(
+        np.concatenate([mz, pmz]), np.concatenate([intensity, pintensity * scale])
+    )
+    return mgf(precursor, charge, merged_mz, merged_intensity)
+
+
+def backbone_ions(seq: str) -> np.ndarray:
+    """Per bond: b and y ions, singly and doubly charged (bonds x 4)."""
+    m = np.array([denovo.RESIDUES[c] for c in seq])
+    prefix = np.cumsum(m)[:-1]
+    b = prefix + denovo.PROTON
+    y = m.sum() - prefix + denovo.H2O + denovo.PROTON
+    return np.stack([b, y, (b + denovo.PROTON) / 2, (y + denovo.PROTON) / 2], axis=1)
+
+
+def all_fragments(seq: str) -> np.ndarray:
+    """b, a and y ions of ``seq``, singly and doubly charged, sorted."""
+    table = backbone_ions(seq)
+    a = table[:, 0] - denovo.CO
+    return np.sort(np.concatenate([table.ravel(), a, (a + denovo.PROTON) / 2]))
+
+
+def covered_bonds(seq: str, mz: np.ndarray, partner: str | None = None) -> np.ndarray:
+    """Per bond: whether a b or y ion (1+ or 2+) matches a peak within ``FRAGMENT_PPM`` that matches no fragment of
+    ``partner``."""
+    table = backbone_ions(seq)
+    peak, hit = nearest_match(mz, table.ravel(), FRAGMENT_PPM)
+    if partner is not None:
+        fragments = all_fragments(partner)
+        _, clash = nearest_match(fragments, mz[peak], FRAGMENT_PPM)
+        hit &= ~clash
+    return hit.reshape(table.shape).any(axis=1)
+
+
+def strict_test(seq: str, task_file: bytes) -> dict:
+    """The key against every adjacent swap, 1-3 residue replacement and ``STRICT_PATHS`` de novo path of the same
+    mass, by the re-ranker's evidence order (fewest uncovered bonds, most ions, most intensity): passes only when the
+    key is strictly first. Returns the verdict, the key's evidence and the strongest alternative with its evidence."""
+    precursor, charge, mz, intensity = denovo.parse_mgf(task_file)
+    target = (precursor - denovo.PROTON) * charge - denovo.H2O
+    tolerance = ALTERNATIVE_PPM * 1e-6 * (target + denovo.H2O)
+    swaps, others = replacements(seq, target, tolerance)
+    paths = denovo.sequence(mz, intensity, precursor, charge, k=STRICT_PATHS)
+    alternatives = sorted(
+        set(swaps) | set(others) | {p for p in paths if p != seq and abs(residue_mass(p) - target) <= tolerance}
+    )
+    key = explain([seq], mz, intensity, charge)[0]
+    best, best_evidence = None, None
+    if alternatives:
+        evidence = explain(alternatives, mz, intensity, charge)
+        top = min(range(len(alternatives)), key=lambda i: (strength(evidence[i]), alternatives[i]))
+        best, best_evidence = alternatives[top], evidence[top]
+    return {
+        "strict": best is None or strength(best_evidence) > strength(key),
+        "key": key,
+        "total": float(np.sum(intensity)),
+        "n_peaks": len(mz),
+        "alternatives": len(alternatives),
+        "best": best,
+        "best_evidence": best_evidence,
+    }
+
+
+def variant_check(seq: str, task_file: bytes, partner: str | None) -> tuple[str | None, dict]:
+    """The variant rules on a shipped file: every bond covered (by an ion the partner does not explain), neither
+    filter program solves it at top-5, and the key is strictly best. Returns the first rule broken (None: kept) and
+    the row fields."""
+    _, _, mz, _ = denovo.parse_mgf(task_file)
+    if not covered_bonds(seq, mz, partner).all():
+        return "a bond without a b or y ion", {}
+    flags = program_flags(task_file, seq)
+    if flags["dp_rank"] or flags["rerank_rank"]:
+        return "a filter program solves it", {}
+    test = strict_test(seq, task_file)
+    if not test["strict"]:
+        return "another sequence explains it as well", {}
+    key, best = test["key"], test["best_evidence"]
+    fields = {
+        **flags,
+        "n_peaks": test["n_peaks"],
+        "matched_ions": int(key[0]),
+        "matched_intensity_fraction": float(key[1]) / test["total"],
+        "uncovered_bonds": int(key[2]),
+        "alternatives_checked": test["alternatives"],
+        "runner_up": None if test["best"] is None else denovo.answer_form(test["best"]),
+        "runner_up_matched_ions": None if best is None else int(best[0]),
+        "runner_up_intensity_fraction": None if best is None else float(best[1]) / test["total"],
+        "runner_up_uncovered_bonds": None if best is None else int(best[2]),
+    }
+    return None, fields
+
+
+def make_variant(job: dict) -> dict:
+    """One variant row's file and fields from its source task (and partner candidates), or the rule that stops it."""
+    seq = job["key"]
+    if job["kind"] == "sparse":
+        task_file = sparse_file(job["task_file"], job["n"])
+        if task_file is None:
+            return {"verdict": "no more peaks than N"}
+        verdict, fields = variant_check(seq, task_file, None)
+        return {"verdict": verdict, "task_file": task_file, "fields": fields}
+    if not job["partners"]:
+        return {"verdict": "no partner in the isolation window"}
+    verdict = None
+    for partner_id, partner_key, partner_file in job["partners"]:
+        task_file = coisolated_file(job["task_file"], partner_file, job["ratio"])
+        verdict, fields = variant_check(seq, task_file, partner_key)
+        if verdict is None:
+            return {"verdict": None, "task_file": task_file, "fields": fields, "partner": partner_id}
+    return {"verdict": verdict}
+
+
+def variant_jobs(kept: list[dict], files: dict[str, bytes]) -> list[dict]:
+    """One job per case of at least ``min(VARIANT_SWEEP)`` residues with no row in plain ``hard``: its source row
+    (seeded among the case's rows), its kind (seeded by case), N or the ratio, and the partner candidates."""
+    hard_cases = {r["case_id"] for r in kept if r["hard"]}
+    by_case: dict[str, list[dict]] = defaultdict(list)
+    for r in kept:
+        if r["length"] >= min(VARIANT_SWEEP) and r["case_id"] not in hard_cases:
+            by_case[r["case_id"]].append(r)
+    pool: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    for r in kept:
+        pool[(r["split"], r["charge"])].append(r)
+    for members in pool.values():
+        members.sort(key=lambda r: (r["precursor_mz"], r["task_id"]))
+    pool_mz = {k: np.array([r["precursor_mz"] for r in v]) for k, v in pool.items()}
+    jobs = []
+    for case in sorted(by_case):
+        source = min(
+            by_case[case], key=lambda r: hashlib.sha256(f"{SEED}:variant-row:{r['task_id']}".encode()).digest()
+        )
+        job = {
+            "source": source,
+            "key": source["key"],
+            "kind": variant_kind(case),
+            "task_file": files[source["task_id"]],
+        }
+        if job["kind"] == "sparse":
+            job["n"] = sparse_peaks(source["task_id"])
+        else:
+            job["ratio"] = partner_ratio(source["task_id"])
+            k = (source["split"], source["charge"])
+            lo, hi = np.searchsorted(
+                pool_mz[k], [source["precursor_mz"] - ISOLATION_MZ, source["precursor_mz"] + ISOLATION_MZ]
+            )
+            candidates = [
+                p
+                for p in pool[k][lo:hi]
+                if abs(p["precursor_mz"] - source["precursor_mz"]) <= ISOLATION_MZ
+                and p["group_id"] != source["group_id"]
+                and abs(p["precursor_mass"] - source["precursor_mass"])
+                > PARTNER_MIN_PPM * 1e-6 * source["precursor_mass"]
+            ]
+            candidates.sort(
+                key=lambda p: hashlib.sha256(f"{SEED}:partner:{source['task_id']}:{p['task_id']}".encode()).digest()
+            )
+            job["candidates"] = len(candidates)
+            job["partners"] = [(p["task_id"], p["key"], files[p["task_id"]]) for p in candidates[:PARTNER_ATTEMPTS]]
+        jobs.append(job)
+    return jobs
+
+
+def variant_rows(kept: list[dict], files: dict[str, bytes], workers: int) -> tuple[list[dict], dict]:
+    """Build every variant row (sources of at least ``min(VARIANT_SWEEP)`` residues), apply the guess filters, pick
+    the minimum length and return the kept variant rows (their files added to ``files``) and the counts."""
+    jobs = variant_jobs(kept, files)
+    results = []
+    with ProcessPoolExecutor(workers, mp_context=WORKER_CONTEXT) as pool:
+        for start in range(0, len(jobs), VARIANT_BATCH):
+            batch = [{k: v for k, v in j.items() if k != "source"} for j in jobs[start : start + VARIANT_BATCH]]
+            results += pool.map(make_variant, batch, chunksize=16)
+            print(f"variants: {len(results)} of {len(jobs)} cases", flush=True)
+    by_id = {r["task_id"]: r for r in kept}
+    made = []
+    for job, result in zip(jobs, results):
+        job["verdict"] = result["verdict"]
+        if result["verdict"] is not None:
+            continue
+        src = job["source"]
+        partner = by_id[result["partner"]] if job["kind"] == "coisolated" else None
+        source_id = f"{job['kind']}:{src['source_id']}" + (f"+{partner['source_id']}" if partner else "")
+        row = dict(src)
+        row.update(result["fields"])
+        row.update(
+            {
+                "task_id": task_id(source_id),
+                "source_id": source_id,
+                "variant": job["kind"],
+                "source_task_id": src["task_id"],
+                "partner_task_id": partner["task_id"] if partner else None,
+                "partner_ratio": job["ratio"] if partner else None,
+                "hard": True,
+                "file_size": len(result["task_file"]),
+            }
+        )
+        row["dp_solved"] = row["dp_rank"] == 1
+        row["runner_up_close"] = row["runner_up"] is not None and (
+            row["runner_up_matched_ions"] >= row["matched_ions"]
+            and row["runner_up_uncovered_bonds"] <= row["uncovered_bonds"]
+            and row["runner_up_intensity_fraction"] >= CLOSE_INTENSITY * row["matched_intensity_fraction"]
+        )
+        files[row["task_id"]] = result["task_file"]
+        made.append(row)
+    guessed = guess_policies(kept, only=made)
+    guessable = set().union(*guessed.values())
+    made = [r for r in made if r["task_id"] not in guessable]
+    sweep = {}
+    for n in VARIANT_SWEEP:
+        sweep[str(n)] = {
+            split: {
+                kind: {
+                    "cases": sum(
+                        j["source"]["split"] == split and j["kind"] == kind and j["source"]["length"] >= n for j in jobs
+                    ),
+                    "kept": sum(r["split"] == split and r["variant"] == kind and r["length"] >= n for r in made),
+                }
+                for kind in VARIANT_KINDS
+            }
+            for split in SPLITS
+        }
+    passing = [
+        n for n in VARIANT_SWEEP if sum(sweep[str(n)]["test"][k]["kept"] for k in VARIANT_KINDS) >= VARIANT_TEST_TARGET
+    ]
+    min_length = max(passing) if passing else min(VARIANT_SWEEP)
+    in_range = [j for j in jobs if j["source"]["length"] >= min_length]
+    counts = {
+        "min_length": min_length,
+        "by_min_length": sweep,
+        "verdicts": {
+            kind: dict(
+                Counter(
+                    "kept" if j["verdict"] is None else j["verdict"] for j in in_range if j["kind"] == kind
+                ).most_common()
+            )
+            for kind in VARIANT_KINDS
+        },
+        "guessable_by_policy": {p: len(v) for p, v in guessed.items()},
+        "partner_candidates_median": float(
+            np.median([j["candidates"] for j in in_range if j["kind"] == "coisolated"] or [0])
+        ),
+    }
+    return [r for r in made if r["length"] >= min_length], counts
+
+
+def features(config: str = "tasks"):
     from datasets import Features, List, Value
 
     columns = {
@@ -953,23 +1331,28 @@ def features():
         "spectra_of_peptide": Value("int32"),
         "tested_before": Value("int32"),
     }
+    if config == "hard":
+        columns |= {
+            "variant": Value("string"),
+            "source_task_id": Value("string"),
+            "partner_task_id": Value("string"),
+            "partner_ratio": Value("float64"),
+        }
     return Features(columns)
 
 
-def write_splits(out: Path, rows: list[dict], files: dict[str, bytes]) -> dict:
+def write_splits(out: Path, rows_of: dict[str, list[dict]], files: dict[str, bytes]) -> dict:
     """Write both configs' parquet shards (in rank order); returns per-config, per-split counts."""
     from datasets import Dataset
 
-    columns = features()
     summary: dict[str, dict] = {}
     for config in CONFIGS:
+        columns = features(config)
+        rows = rows_of[config]
         (out / config).mkdir(parents=True)
         summary[config] = {}
         for split in SPLITS:
-            members = sorted(
-                (r for r in rows if r["split"] == split and (config == "tasks" or r["hard"])),
-                key=lambda r: r["rank"],
-            )
+            members = sorted((r for r in rows if r["split"] == split), key=lambda r: r["rank"])
             records = {key: [files[r["task_id"]] if key == "task_file" else r[key] for r in members] for key in columns}
             dataset = Dataset.from_dict(records, features=columns)
             nbytes = sum(len(files[r["task_id"]]) for r in members)
@@ -981,7 +1364,7 @@ def write_splits(out: Path, rows: list[dict], files: dict[str, bytes]) -> dict:
             summary[config][split] = split_summary(members, nbytes, shards)
             print(f"{config}/{split}: {summary[config][split]['tasks']} tasks, {shards} shards", flush=True)
         summary[config]["all"] = split_summary(
-            [r for r in rows if config == "tasks" or r["hard"]],
+            rows,
             sum(summary[config][s]["file_bytes"] for s in SPLITS),
             sum(summary[config][s]["shards"] for s in SPLITS),
         )
@@ -1002,6 +1385,7 @@ def split_summary(members: list[dict], nbytes: int, shards: int) -> dict:
         "memory_risk": sum(r["memory_risk"] for r in members),
         "runner_up_close": sum(r["runner_up_close"] for r in members),
         "oxidised": sum(r["oxidised"] for r in members),
+        "by_variant": dict(sorted(Counter(r.get("variant", "none") for r in members).items())),
         "by_pool_type": dict(sorted(Counter(r["pool_type"] for r in members).items())),
         "by_pool": dict(sorted(Counter(r["pool"] for r in members).items())),
         "by_charge": dict(sorted(Counter(str(r["charge"]) for r in members).items())),
@@ -1049,20 +1433,29 @@ def assemble(work: Path, out: Path, summaries: list[dict], sources: dict, partia
         )
         for rank, r in enumerate(members):
             r["rank"] = rank
-    with ProcessPoolExecutor(workers) as pool:
+    with ProcessPoolExecutor(workers, mp_context=WORKER_CONTEXT) as pool:
         flags = pool.map(program_flags, [files[r["task_id"]] for r in kept], [r["key"] for r in kept], chunksize=64)
         for r, f in zip(kept, flags):
             r.update(f)
             r["hard"] = in_hard(r)
     print(f"de novo program and re-ranker run on {len(kept)} task files", flush=True)
+    base_counts = counts(summaries, accepted, tested, chosen, rows, kept, passed, group_sizes, split_of)
+    del accepted, tested, mz_col, int_col
+    variants, variant_counts = variant_rows(kept, files, workers)
+    print(f"{len(variants)} variant rows (minimum length {variant_counts['min_length']})", flush=True)
+    hard_rows = hard_config_rows(kept, variants)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    splits = write_splits(out, kept, files)
+    splits = write_splits(out, {"tasks": kept, "hard": hard_rows}, files)
+    census = json.loads((work / "stage" / "peak_census.json").read_text())
+    expected = tuple(census["percentiles"][str(q)] for q in SPARSE_PERCENTILES)
+    assert expected == SPARSE_PEAKS, f"SPARSE_PEAKS should be {expected} (the peak census)"
     report = {
         "partial": partial,
         "configs": splits,
-        "counts": counts(summaries, accepted, tested, chosen, rows, kept, passed, group_sizes, split_of),
+        "counts": base_counts | {"variants": variant_counts, "hard_rows": len(hard_rows)},
+        "peak_census": {k: census[k] for k in ("population", "spectra", "percentiles")},
         "split_membership": {split: sorted({r["group_id"] for r in kept if r["split"] == split}) for split in SPLITS},
         "provenance": provenance(summaries, sources),
         "settings": settings(),
@@ -1070,6 +1463,25 @@ def assemble(work: Path, out: Path, summaries: list[dict], sources: dict, partia
     (out / "build_report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
     (out / "README.md").write_text(dataset_card(report, None))
     print(json.dumps({"configs": {c: splits[c]["all"]["tasks"] for c in CONFIGS}}), flush=True)
+
+
+def hard_config_rows(kept: list[dict], variants: list[dict]) -> list[dict]:
+    """The ``hard`` config: the plain hard rows and the variant rows, all with ``HARD_QUESTION``, in a seeded order of
+    their own per split."""
+    plain = [
+        dict(r, variant="none", source_task_id=r["task_id"], partner_task_id=None, partner_ratio=None)
+        for r in kept
+        if r["hard"]
+    ]
+    rows = [dict(r, question=HARD_QUESTION) for r in [*plain, *variants]]
+    for split in SPLITS:
+        members = sorted(
+            (r for r in rows if r["split"] == split),
+            key=lambda r: hashlib.sha256(f"{SEED}:hard-rank:{r['task_id']}".encode()).hexdigest(),
+        )
+        for rank, r in enumerate(members):
+            r["rank"] = rank
+    return rows
 
 
 def counts(summaries, accepted, tested, chosen, rows, kept, passed, group_sizes, split_of) -> dict:
@@ -1181,6 +1593,18 @@ def settings() -> dict:
         "rerank_fragment_ppm": denovo.FRAGMENT_PPM,
         "hard_min_length": HARD_MIN_LENGTH,
         "hard_sweep": list(HARD_SWEEP),
+        "variant_kinds": list(VARIANT_KINDS),
+        "variant_sweep": list(VARIANT_SWEEP),
+        "variant_test_target": VARIANT_TEST_TARGET,
+        "sparse_percentiles": list(SPARSE_PERCENTILES),
+        "sparse_peaks": list(SPARSE_PEAKS),
+        "isolation_mz": ISOLATION_MZ,
+        "partner_ratio": list(PARTNER_RATIO),
+        "partner_min_ppm": PARTNER_MIN_PPM,
+        "partner_attempts": PARTNER_ATTEMPTS,
+        "merge_ppm": MERGE_PPM,
+        "strict_paths": STRICT_PATHS,
+        "hard_question": HARD_QUESTION,
         "task_file_name": TASK_FILE_NAME,
         "question": QUESTION,
     }
@@ -1260,8 +1684,10 @@ PRIDE links PXD010595 to Gessulat et al. 2019 and PXD021013 to Zolg et al. 2017;
 peptide spectra of PXD021013.
 
 **Changes made:** each spectrum is written as an MGF block with the measured precursor m/z (5 decimals), the charge
-and the peaks as stored in the copy (m/z with 5 decimals, intensity with 1). Nothing else is altered and no peak is
-removed. The file carries no title, scan number, retention time or sequence.
+and the peaks as stored in the copy (m/z with 5 decimals, intensity with 1). In the `tasks` config and the plain
+rows of `hard`, nothing else is altered and no peak is removed. The sparse rows of `hard` keep only a spectrum's most
+intense peaks, and the co-isolated rows add a second peptide's peaks (see below). The file carries no title, scan
+number, retention time or sequence.
 
 ## The task
 
@@ -1272,6 +1698,7 @@ removed. The file carries no title, scan number, retention time or sequence.
 - Variable modification: oxidised methionine (+15.995 Da), written `M(ox)` in the answer. $oxidised of the
   $tasks tasks carry it. No other modification occurs.
 - I and L have the same mass and are scored as the same residue.
+- The `hard` prompt adds one sentence: "$hard_sentence"
 
 ## How the tasks are made
 
@@ -1304,9 +1731,28 @@ removed. The file carries no title, scan number, retention time or sequence.
    bonds, then most matched ions, then most matched intensity). `dp_rank` and `rerank_rank` give the key's place in
    each list (0: absent). `memory_risk` marks peptides found in the canonical sequence of one of the 50 human genes
    with the most PubMed records (NCBI `gene2pubmed`), where a model may remember the sequence.
-1. **The `hard` config.** The tasks of at least $hard_min_length residues whose key is in neither top five (column
-   `hard`). Rows keep their `tasks` split and rank. The length cutoff is the largest in 12 to 18 that leaves at least
-   1,000 `hard` test tasks (table below).
+1. **The `hard` config, plain rows.** The tasks of at least $hard_min_length residues whose key is in neither top
+   five (column `hard`). The length cutoff is the largest in 12 to 18 that leaves at least 1,000 `hard` test tasks
+   (table below).
+1. **The `hard` config, variant rows** (column `variant`). Sources: the `tasks` rows of at least $variant_min_length
+   residues whose peptide (`case_id`) has no plain `hard` row, one row per case (seeded), the kind chosen by a seeded
+   hash of the case. A **sparse** row is a derived spectrum: the N most intense peaks of the source task, N drawn per
+   row from $sparse_lo to $sparse_hi, the 10th to 25th percentile of the peak counts of the $census_spectra source
+   spectra of the CC0 pools with charge 2 or 3 and 7 to 25 residues. A **co-isolated** row is a sum of two real
+   spectra: the source task plus a `tasks` spectrum of another peptide of the same charge and split, from another
+   group, whose precursor m/z lies from $isolation m/z below the target's (inclusive) to $isolation above (exclusive; the copy records no isolation window) and
+   whose mass differs by more than 10 ppm; the partner is scaled to a share of the target's total ion current drawn
+   per row from 0.3 to 1.0, peaks closer than 20 ppm merge (summed intensity, the stronger peak's m/z), and up to 3
+   partners are tried in seeded order. `PEPMASS` and `CHARGE` stay the target's. A variant is kept only when the
+   shipped peaks fix the key: every bond has a b or y ion (singly or doubly charged) within 20 ppm, on a peak that
+   matches no fragment of the partner; the key is strictly first by the re-ranker's evidence order among every
+   adjacent swap, every 1-3 residue replacement and the program's $strict_paths best paths of the same mass; and
+   neither filter program has it in its top five. The guess filters above run on the variants too. Real
+   lower-quality spectra of the same precursor exist in the copy, but a probe of its test file found they rarely pass
+   these rules and are not sparse (median 162 peaks, above the source median), so sparse rows are derived. The minimum
+   source length is the largest in 10 to 15 that leaves at least 1,000 variant test rows (table below). Variant rows
+   keep their source's split, group and key and carry `source_task_id` (and `partner_task_id`, `partner_ratio`).
+1. **Order.** `hard` has a seeded order of its own per split, so its first 1,000 test rows mix the three kinds.
 
 No model is used at any step.
 
@@ -1328,6 +1774,15 @@ $pool_table
 neither solves. The build uses L = $hard_min_length.
 
 $sweep_table
+
+Variant rows by minimum source length (L): cases of at least L residues per kind (test), how many of them give a kept
+variant, and the kept rows over all splits. The build uses L = $variant_min_length.
+
+$variant_sweep_table
+
+$variant_verdict_table
+
+$kind_table
 
 ## Columns
 
@@ -1358,9 +1813,14 @@ $baselines
   rest on small peaks; filter on the column for a stricter set.
 - Peptides from well-studied proteins could be completed from memory; `memory_risk` flags the obvious ones only.
 - The cheap program solves $dp_solved of the $tasks tasks at top-1 and $dp_top5 at top-5, and its re-ranker
-  $rerank_top5 at top-5. `hard` ($hard tasks) is a filter on these two programs and on length, not a measure of
-  difficulty: a wider search by the same program, held out of the filter (see Baselines), still solves part of it,
-  because the uniqueness rule only admits spectra whose key explains nearly every bond.
+  $rerank_top5 at top-5. `hard` ($hard_rows rows, $hard of them plain) is a filter on these two programs, not a
+  measure of difficulty: a wider search by the same program, held out of the filter (see Baselines), still solves
+  part of it, because only spectra whose key explains every bond are admitted.
+- Sparse rows are derived, not recorded: keeping the most intense peaks keeps the strongest backbone ions, so they
+  are cleaner than a real low-abundance spectrum of the same peak count, and only spectra with a b or y ion for every
+  bond among those peaks qualify. Co-isolated rows sum two spectra recorded separately; a real co-isolation also
+  shares ion statistics and isotope envelopes, which a sum does not reproduce. Co-isolated files hold more peaks than
+  plain ones, so the kind can be told from the file.
 - The key is the synthesised sequence plus an inferred oxidation call: $oxidised tasks carry `M(ox)`, whose
   presence rests on the precursor mass and whose site comes from the source's search-engine identification.
 - "No blind guess passes" holds for the listed policies only (mass-bin prior, composition guesses; see Baselines). A
@@ -1394,8 +1854,8 @@ COLUMN_DOCS = [
     ("`source_id`", "`<source file tag>:<row>` in the Hub copy"),
     ("`group_id`", "the group of peptides that share 7 residues (no group is in two splits)"),
     ("`case_id`", "the peptide without M(ox), I written as L; use it to cluster intervals"),
-    ("`rank`", "position in the split's seeded order (the `hard` config keeps the `tasks` rank)"),
-    ("`question`", "the exact prompt text"),
+    ("`rank`", "position in the split's seeded order (`hard` has an order of its own)"),
+    ("`question`", "the exact prompt text (one text for `tasks`, one for `hard`)"),
     ("`answer`", "the content of the expected `Answer:` line: the synthesised sequence, `M(ox)` for oxidised M"),
     ("`task_file`, `task_file_name`", "the MGF bytes the model sees and their file name (`spectrum.mgf`)"),
     ("`peptide`, `length`, `oxidised`", "the unmodified sequence, its length in residues and whether it has M(ox)"),
@@ -1424,6 +1884,12 @@ COLUMN_DOCS = [
     (
         "`spectra_of_peptide`, `tested_before`",
         "candidate spectra of the peptide in its source file, spectra tested first",
+    ),
+    ("`variant` (`hard` only)", "`none` (plain), `sparse` or `coisolated`"),
+    ("`source_task_id` (`hard` only)", "the `tasks` row the row comes from (its own id for plain rows)"),
+    (
+        "`partner_task_id`, `partner_ratio` (`hard` only)",
+        "co-isolated rows: the partner's `tasks` id and its share of the target's total ion current",
     ),
 ]
 
@@ -1523,6 +1989,38 @@ def dataset_card(report: dict, baselines: dict | None) -> str:
             for t in pool_types
         ],
     )
+    v = c["variants"]
+    variant_sweep_table = markdown_table(
+        ["L", "sparse cases test", "sparse kept test", "co-isolated cases test", "co-isolated kept test", "kept all"],
+        [
+            [
+                int(n),
+                d["test"]["sparse"]["cases"],
+                d["test"]["sparse"]["kept"],
+                d["test"]["coisolated"]["cases"],
+                d["test"]["coisolated"]["kept"],
+                sum(d[s][k]["kept"] for s in SPLITS for k in VARIANT_KINDS),
+            ]
+            for n, d in sorted(v["by_min_length"].items(), key=lambda kv: int(kv[0]))
+        ],
+    )
+    reasons = sorted({r for k in VARIANT_KINDS for r in v["verdicts"][k]}, key=lambda r: (r == "kept", r))
+    variant_verdict_table = markdown_table(
+        [f"variant cases of at least {v['min_length']} residues (all splits), by outcome", "sparse", "co-isolated"],
+        [[r, v["verdicts"]["sparse"].get(r, 0), v["verdicts"]["coisolated"].get(r, 0)] for r in reasons],
+    )
+    kind_table = markdown_table(
+        ["`hard` rows by kind", *SPLITS, "all"],
+        [
+            [
+                k,
+                *[configs["hard"][s]["by_variant"].get(k, 0) for s in SPLITS],
+                configs["hard"]["all"]["by_variant"].get(k, 0),
+            ]
+            for k in ("none", *VARIANT_KINDS)
+        ],
+    )
+    hard_settings = report["settings"]
     tasks = c["tasks"]
     prov = report["provenance"]
     return CARD.substitute(
@@ -1551,6 +2049,17 @@ def dataset_card(report: dict, baselines: dict | None) -> str:
         hard=f"{c['hard_tasks']:,}",
         close=f"{c['runner_up_close_tasks']:,}",
         seed=report["settings"]["seed"],
+        hard_sentence=hard_settings["hard_question"].split("\n\n")[0].split("same residue. ")[1],
+        variant_min_length=v["min_length"],
+        sparse_lo=hard_settings["sparse_peaks"][0],
+        sparse_hi=hard_settings["sparse_peaks"][1],
+        census_spectra=f"{report['peak_census']['spectra']:,}",
+        isolation=hard_settings["isolation_mz"],
+        strict_paths=hard_settings["strict_paths"],
+        variant_sweep_table=variant_sweep_table,
+        variant_verdict_table=variant_verdict_table,
+        kind_table=kind_table,
+        hard_rows=f"{c['hard_rows']:,}",
     )
 
 
@@ -1564,6 +2073,9 @@ def main() -> None:
     parser.add_argument("--out", help="Output directory (default <work-dir>/dataset or dataset-partial).")
     parser.add_argument("--card-only", action="store_true", help="Re-render the dataset card from an existing build.")
     parser.add_argument(
+        "--peak-census", action="store_true", help="Only measure the source's peak-count distribution (downloads)."
+    )
+    parser.add_argument(
         "--baselines", help="baselines.json from scripts/peptide-sequencing/baselines.py, for the card."
     )
     args = parser.parse_args()
@@ -1574,6 +2086,9 @@ def main() -> None:
         report = json.loads((out / "build_report.json").read_text())
         baselines = json.loads(Path(args.baselines).read_text()) if args.baselines else None
         (out / "README.md").write_text(dataset_card(report, baselines))
+        return
+    if args.peak_census:
+        print(json.dumps(peak_census(work)["percentiles"]))
         return
     indices = list(range(args.files or len(SOURCE_FILES)))
     if args.assemble_only:

@@ -32,6 +32,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_dataset as builder  # noqa: E402  (only to construct planted variant rows; the validator stays independent)
+
 HARD_MIN_LENGTH = 15
 """The build's ``hard`` length cutoff."""
 
@@ -132,7 +135,7 @@ def plant(rows: list[dict], hard: list[dict], train_group: str, stage: pa.Table)
 
     row = next(r for r in pick if r["hard"])
     hard[:] = [h for h in hard if h["task_id"] != row["task_id"]]
-    faults.append(("hard: one hard task left out", "hard is the hard-flag subset", "test"))
+    faults.append(("hard: one hard task left out", "hard plain rows are the hard-flag tasks", ""))
 
     row = next(r for r in pick if r["length"] < HARD_MIN_LENGTH and r["dp_rank"] == 0 and r["rerank_rank"] == 0)
     row["hard"] = True
@@ -165,9 +168,101 @@ def plant(rows: list[dict], hard: list[dict], train_group: str, stage: pa.Table)
 
 
 def add_to_hard(hard: list[dict], row: dict) -> None:
-    """Insert a copy of ``row`` into the ``hard`` rows at its rank."""
-    hard.append(dict(row))
-    hard.sort(key=lambda h: h["rank"])
+    """Append ``row`` to the ``hard`` rows as a plain row (or as given, when it already is a variant row)."""
+    extra = {"variant": "none", "source_task_id": row["task_id"], "partner_task_id": None, "partner_ratio": None}
+    hard.append({**extra, **row, "question": builder.HARD_QUESTION, "rank": len(hard)})
+
+
+def drop_bond(task_file: bytes, answer: str) -> bytes:
+    """The file without the peaks within 25 ppm of any b, a or y ion (1+ and 2+) of the key's middle bond."""
+    seq = builder.tokens_of(answer)
+    k = len(seq) // 2
+    prefix = builder.residue_mass(seq[:k])
+    b = prefix + builder.denovo.PROTON
+    y = builder.residue_mass(seq) - prefix + builder.denovo.H2O + builder.denovo.PROTON
+    ions = np.array([b, y, b - builder.denovo.CO])
+    ions = np.concatenate([ions, (ions + builder.denovo.PROTON) / 2])
+    lines = task_file.decode().split("\n")
+    keep = [
+        line
+        for line in lines
+        if not re.fullmatch(r"[\d.]+ [\d.]+", line) or np.all(np.abs(float(line.split()[0]) - ions) > 25e-6 * ions)
+    ]
+    return "\n".join(keep).encode()
+
+
+def variant_row(source: dict, kind: str, task_file: bytes, partner: dict | None = None, ratio: float | None = None):
+    """A variant row built the way the builder builds one, with the flags and evidence of ``task_file``."""
+    seq = builder.tokens_of(source["answer"])
+    _, fields = builder.variant_check(seq, task_file, None)
+    fields = fields or builder.program_flags(task_file, seq)
+    sid = f"{kind}:{source['source_id']}" + (f"+{partner['source_id']}" if partner else "")
+    row = {**source, **fields, "task_file": task_file, "source_id": sid, "task_id": builder.task_id(sid)}
+    row.update(
+        variant=kind,
+        source_task_id=source["task_id"],
+        partner_task_id=partner["task_id"] if partner else None,
+        partner_ratio=ratio,
+        hard=True,
+        n_peaks=len(builder.denovo.parse_mgf(task_file)[2]),
+    )
+    row["dp_solved"] = row["dp_rank"] == 1
+    return row
+
+
+def plant_variants(rows: list[dict], hard: list[dict], train_ids: list[str]) -> list:
+    """Faults on the variant rows of ``hard`` (test split)."""
+    faults = []
+    variants = sorted((h for h in hard if h["variant"] != "none"), key=lambda h: h["task_id"])
+    pick = iter(variants)
+
+    def fault(name: str, check: str, row: dict, detail: str = "") -> None:
+        faults.append((name, check, re.escape(row["task_id"]) + detail))
+
+    row = next(pick)
+    row["task_file"] = drop_bond(row["task_file"], row["answer"])
+    fault(
+        "variant: the ions of one bond removed",
+        "variant: file, coverage, filters and strict best",
+        row,
+        ": .*have no b or y ion",
+    )
+
+    row = next(r for r in pick if r["variant"] == "coisolated")
+    row["partner_task_id"] = train_ids[0]
+    fault("variant: partner from the train split", "variant: partner in the same split", row)
+
+    pairs = sorted(rows, key=lambda r: (r["charge"], r["precursor_mass"]))
+    a, b = next(
+        (a, b)
+        for a, b in zip(pairs, pairs[1:])
+        if a["charge"] == b["charge"]
+        and a["group_id"] != b["group_id"]
+        and abs(a["precursor_mass"] - b["precursor_mass"]) <= 10e-6 * a["precursor_mass"]
+    )
+    ratio = builder.partner_ratio(a["task_id"])
+    row = variant_row(a, "coisolated", builder.coisolated_file(a["task_file"], b["task_file"], ratio), b, ratio)
+    add_to_hard(hard, row)
+    fault("variant: partner within 10 ppm of the target", "variant: partner mass differs by more than 10 ppm", row)
+
+    hard_cases = {r["case_id"] for r in rows if r["hard"]}
+    solved = None
+    for r in sorted(rows, key=lambda r: r["task_id"]):
+        if r["length"] >= 12 and r["case_id"] not in hard_cases and builder.variant_kind(r["case_id"]) == "sparse":
+            f = builder.sparse_file(r["task_file"], builder.sparse_peaks(r["task_id"]))
+            if f and builder.program_flags(f, builder.tokens_of(r["answer"]))["dp_rank"]:
+                solved = variant_row(r, "sparse", f)
+                break
+    add_to_hard(hard, solved)
+    fault("variant: one the de novo program solves", "variant: filter flags", solved)
+
+    source = next(r for r in sorted(rows, key=lambda r: r["task_id"]) if r["hard"])
+    row = variant_row(
+        source, "sparse", builder.sparse_file(source["task_file"], builder.sparse_peaks(source["task_id"]))
+    )
+    add_to_hard(hard, row)
+    fault("variant: of a case already in hard", "variant: source case has no plain hard row", row)
+    return faults
 
 
 def remove_bond_peaks(stage: pa.Table, row: dict) -> pa.Table:
@@ -225,11 +320,12 @@ def main() -> int:
 
     tasks, hard = load("tasks"), load("hard")
     rows, hard_rows = tasks.to_list(), hard.to_list()
-    train_group = Dataset.from_parquet(sorted(str(f) for f in (source / "tasks").glob("train-*.parquet")))[0][
-        "group_id"
-    ]
+    train = pq.read_table(sorted((source / "tasks").glob("train-*.parquet"))[0], columns=["task_id", "group_id"])
+    train_group = train.column("group_id")[0].as_py()
     stage = pq.read_table(work / "stage" / "test-00000-accepted.parquet")
+    variant_faults = plant_variants(rows, hard_rows, train.column("task_id").to_pylist()[:5])
     faults, stage = plant(rows, hard_rows, train_group, stage)
+    faults += variant_faults
     pq.write_table(stage, mutant / "stage" / "test-00000-accepted.parquet")
     Dataset.from_list(rows, features=tasks.features).to_parquet(data / "tasks" / "test-00000-of-00001.parquet")
     Dataset.from_list(hard_rows, features=hard.features).to_parquet(data / "hard" / "test-00000-of-00001.parquet")

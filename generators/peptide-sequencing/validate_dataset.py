@@ -42,6 +42,7 @@ import importlib.util
 import itertools
 import json
 import math
+import multiprocessing
 import random
 import re
 import sys
@@ -140,6 +141,50 @@ QUESTION = (
     "C-terminus; I and L count as the same residue.\n\n"
     'End your reply with a line of the form "Answer: PEPTIDESEQ".'
 )
+HARD_QUESTION = (
+    QUESTION.split("\n\n")[0]
+    + (
+        " The spectrum may have few peaks, or may also hold fragment ions of a second peptide isolated together with this "
+        "one; the answer is the peptide with the precursor m/z and charge given in the file.\n\n"
+    )
+    + QUESTION.split("\n\n")[1]
+)
+KINDS = ("sparse", "coisolated")
+VARIANT_LENGTHS = range(10, 16)
+VARIANT_TEST_ROWS = 1000
+SPARSE_RANGE = (47, 84)
+"""10th and 25th percentile of the source's peak counts (the stage's ``peak_census.json``, checked below)."""
+WINDOW_MZ = 1.0
+RATIO_RANGE = (0.3, 1.0)
+PARTNER_PPM = 10 * PPM
+PARTNER_TRIES = 3
+MERGE_TOLERANCE = 20 * PPM
+STRICT_PATHS = 50
+INHERITED = (
+    "group_id",
+    "case_id",
+    "answer",
+    "peptide",
+    "length",
+    "oxidised",
+    "charge",
+    "precursor_mz",
+    "precursor_mass",
+    "precursor_error_ppm",
+    "memory_risk",
+    "memory_genes",
+    "log10_orderings",
+    "pool",
+    "pool_type",
+    "pride_project",
+    "hf_file",
+    "hf_row",
+    "scan_number",
+    "evidence_index",
+    "spectra_of_peptide",
+    "tested_before",
+)
+"""Columns a variant row copies from its source task."""
 PEAK_LINE = re.compile(rb"\d+\.\d{5} \d+\.\d")
 KEY_COLUMNS = (
     "task_id",
@@ -363,6 +408,152 @@ def rejected_check(job: dict) -> str | None:
 
 
 # --------------------------------------------------------------------------------------
+# Variant rows of hard
+# --------------------------------------------------------------------------------------
+def unit(label: str) -> float:
+    return int(hashlib.sha256(f"{SEED}:{label}".encode()).hexdigest()[:13], 16) / 16**13
+
+
+def in_window(mz: float, target: float) -> bool:
+    """The isolation window: from ``WINDOW_MZ`` below the target (inclusive) to ``WINDOW_MZ`` above it (exclusive)."""
+    return target - WINDOW_MZ <= mz < target + WINDOW_MZ and abs(mz - target) <= WINDOW_MZ
+
+
+def kind_of(case: str) -> str:
+    return KINDS[int(hashlib.sha256(f"{SEED}:variant-kind:{case}".encode()).hexdigest(), 16) % 2]
+
+
+def peaks_wanted(source_task_id: str) -> int:
+    return SPARSE_RANGE[0] + int(unit(f"sparse-peaks:{source_task_id}") * (SPARSE_RANGE[1] - SPARSE_RANGE[0] + 1))
+
+
+def ratio_wanted(source_task_id: str) -> float:
+    return round(RATIO_RANGE[0] + (RATIO_RANGE[1] - RATIO_RANGE[0]) * unit(f"partner-ratio:{source_task_id}"), 3)
+
+
+def expected_sparse(source_file: bytes, n: int) -> bytes:
+    """The ``n`` most intense peaks of the source file (ties: lower m/z), in m/z order."""
+    pmz, charge, mz, intensity, _ = parse_mgf(source_file)
+    order = sorted(range(len(mz)), key=lambda i: (-intensity[i], i))[:n]
+    keep = sorted(order)
+    return expected_mgf(pmz, charge, [mz[i] for i in keep], [intensity[i] for i in keep])
+
+
+def expected_coisolated(target_file: bytes, partner_file: bytes, ratio: float) -> bytes:
+    """Target plus scaled partner; peaks within 20 ppm of the previous one in m/z order merge (summed intensity, the
+    strongest one's m/z)."""
+    pmz, charge, mz, intensity, _ = parse_mgf(target_file)
+    _, _, qmz, qintensity, _ = parse_mgf(partner_file)
+    scale = ratio * float(np.sum(intensity)) / float(np.sum(qintensity))
+    peaks = [(float(m), float(i)) for m, i in zip(mz, intensity)] + [
+        (float(m), float(i)) for m, i in zip(qmz, qintensity * scale)
+    ]
+    peaks = sorted(peaks, key=lambda p: (p[0], -p[1]))
+    out: list[list[float]] = []
+    last = None
+    for m, i in peaks:
+        if out and m - last <= MERGE_TOLERANCE * m:
+            out[-1][1] += i
+            if i > out[-1][2]:
+                out[-1][0], out[-1][2] = m, i
+        else:
+            out.append([m, i, i])
+        last = m
+    return expected_mgf(pmz, charge, [g[0] for g in out], [g[1] for g in out])
+
+
+def backbone(seq: str) -> np.ndarray:
+    """Rows are bonds; columns b, y, b2+, y2+."""
+    prefix = np.cumsum([MASS[c] for c in seq])[:-1]
+    b = prefix + PROTON
+    y = mass_of(seq) - prefix + WATER + PROTON
+    return np.stack([b, y, (b + PROTON) / 2, (y + PROTON) / 2], axis=1)
+
+
+def partner_fragments(seq: str) -> np.ndarray:
+    table = backbone(seq)
+    a = table[:, 0] - CARBON_MONOXIDE
+    return np.sort(np.concatenate([table.ravel(), a, (a + PROTON) / 2]))
+
+
+def uncovered(seq: str, mz: np.ndarray, partner: str | None) -> list[int]:
+    """Bonds with no b or y ion (1+ or 2+) on a peak, counting only peaks that match no fragment of the partner."""
+    hit = matches(mz, backbone(seq))
+    if partner is not None:
+        fragments = partner_fragments(partner)
+        for (bond, column), peak in np.ndenumerate(hit):
+            if peak >= 0 and (matches(fragments, np.array([mz[peak]])) >= 0).any():
+                hit[bond, column] = -1
+    return [k for k in range(hit.shape[0]) if not (hit[k] >= 0).any()]
+
+
+def ties_or_beats(alt: tuple[int, float, int], key: tuple[int, float, int]) -> bool:
+    """``alt`` is at least as good as ``key`` in the re-ranker's order (uncovered bonds, ions, intensity)."""
+    if alt[2] != key[2]:
+        return alt[2] < key[2]
+    if alt[0] != key[0]:
+        return alt[0] > key[0]
+    return alt[1] >= key[1] * (1 - 1e-9)
+
+
+def variant_check(job: dict) -> list[str]:
+    """Re-derive one variant row: its file, the bond coverage, both filter programs, the strict-best test and the
+    stored evidence."""
+    problems = []
+    seq, task_file = job["key"], job["task_file"]
+    inputs = [job["source_file"]] + ([job["partner_file"]] if job["variant"] == "coisolated" else [])
+    if any(not parse_mgf(f)[2].size or parse_mgf(f)[4] for f in inputs + [task_file]):
+        return [f"{job['task_id']}: its file, its source's or its partner's is not a well-formed spectrum"]
+    if job["variant"] == "sparse":
+        expected = expected_sparse(job["source_file"], job["n"])
+    else:
+        expected = expected_coisolated(job["source_file"], job["partner_file"], job["ratio"])
+    if task_file != expected:
+        problems.append("file differs from its derivation")
+    pmz, charge, mz, intensity, _ = parse_mgf(task_file)
+    gaps = uncovered(seq, mz, job.get("partner_key"))
+    if gaps:
+        problems.append(f"bonds {gaps} have no b or y ion of their own")
+    on_file = [p.replace("m", "o") for p in denovo.sequence(mz, intensity, pmz, charge, k=RERANK_PATHS)]
+    reranked = sorted(on_file, key=lambda p: rerank_order(p, mz, intensity, charge))
+    if [to_internal(p) for p in job["dp_top5"]] != on_file[: denovo.TOP_K]:
+        problems.append(f"dp_top5 {job['dp_top5']} differs from the program's")
+    if [to_internal(p) for p in job["rerank_top5"]] != reranked[: denovo.TOP_K]:
+        problems.append(f"rerank_top5 {job['rerank_top5']} differs from the re-ranked")
+    if seq in on_file[: denovo.TOP_K] or seq in reranked[: denovo.TOP_K]:
+        problems.append("a filter program solves it at top-5")
+    target = (pmz - PROTON) * charge - WATER
+    tolerance = ALTERNATIVE_TOLERANCE * (target + WATER)
+    wide = [p.replace("m", "o") for p in denovo.sequence(mz, intensity, pmz, charge, k=STRICT_PATHS)]
+    alternatives = same_mass_alternatives(seq, target) | {
+        p for p in wide if p != seq and abs(mass_of(p) - target) <= tolerance
+    }
+    key_ev = evidence(seq, mz, intensity, charge)
+    total = float(intensity.sum())
+    if key_ev[0] != job["matched_ions"] or key_ev[2] != job["uncovered_bonds"]:
+        problems.append(f"evidence {key_ev} differs from the stored one")
+    if abs(key_ev[1] / total - job["matched_intensity_fraction"]) > 1e-9:
+        problems.append("matched intensity fraction differs")
+    if len(alternatives) != job["alternatives_checked"]:
+        problems.append(f"{len(alternatives)} alternatives found, {job['alternatives_checked']} stored")
+    strongest = None
+    for alt in sorted(alternatives):
+        ev = evidence(alt, mz, intensity, charge)
+        if ties_or_beats(ev, key_ev):
+            problems.append(f"{to_answer(alt)} explains the shipped peaks as well as the key ({ev} vs {key_ev})")
+            break
+        if strongest is None or (ev[2], -ev[0], -ev[1]) < (strongest[1][2], -strongest[1][0], -strongest[1][1]):
+            strongest = (alt, ev)
+    if job["runner_up"] is not None and strongest is not None:
+        ev = evidence(to_internal(job["runner_up"]), mz, intensity, charge)
+        if (ev[2], -ev[0], -ev[1]) != (strongest[1][2], -strongest[1][0], -strongest[1][1]):
+            problems.append(f"runner_up {job['runner_up']} is not the strongest alternative")
+    elif (job["runner_up"] is None) != (strongest is None):
+        problems.append("runner_up present without alternatives, or missing")
+    return [f"{job['task_id']}: {p}" for p in problems]
+
+
+# --------------------------------------------------------------------------------------
 # Source files
 # --------------------------------------------------------------------------------------
 def fetch(path: str, dest: Path) -> None:
@@ -577,14 +768,15 @@ def composition_passes(answer: str) -> bool:
     return False
 
 
-def mass_bin_passes(rows: list[dict]) -> set[str]:
-    """Task ids the mass-bin prior passes (train rows judged against other groups' train rows)."""
+def mass_bin_passes(rows: list[dict], only: list[dict] | None = None) -> set[str]:
+    """Task ids the mass-bin prior passes among ``only`` (default ``rows``): train rows judged against other groups'
+    train rows of ``rows``."""
     bins = defaultdict(list)
     for r in rows:
         if r["split"] == "train":
             bins[(r["length"], math.floor(r["precursor_mass"] / MASS_BIN))].append(r)
     passed = set()
-    for r in rows:
+    for r in rows if only is None else only:
         pool = [
             o
             for o in bins[(r["length"], math.floor(r["precursor_mass"] / MASS_BIN))]
@@ -595,6 +787,158 @@ def mass_bin_passes(rows: list[dict]) -> set[str]:
             mode = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
             passed |= {r["task_id"]} if mode == "".join(residues_of(r["answer"])) else set()
     return passed
+
+
+def hard_checks(work: Path, report: dict, rows: list[dict], configs: dict, problems: Problems, quick: bool) -> list:
+    """The ``hard`` config: one prompt, the plain rows, every rule of the variant rows, the variant counts. Returns the
+    variant jobs for ``variant_check``."""
+    census = json.loads((work / "stage" / "peak_census.json").read_text())
+    problems.check(
+        (census["percentiles"]["10"], census["percentiles"]["25"]) == SPARSE_RANGE, "peak census gives the N range"
+    )
+    by_id = {r["task_id"]: r for r in rows}
+    hard_cases = {r["case_id"] for r in rows if r["hard"]}
+    hard = [dict(h, split=s) for s in SPLITS for h in configs["hard"][s]]
+    for h in hard:
+        problems.check(h["question"] == HARD_QUESTION, "hard prompt", h["task_id"])
+        problems.check(h["variant"] in ("none", *KINDS) and h["hard"], "variant column", h["task_id"])
+    plain = [h for h in hard if h["variant"] == "none"]
+    problems.check(
+        sorted(h["task_id"] for h in plain) == sorted(r["task_id"] for r in rows if r["hard"]),
+        "hard plain rows are the hard-flag tasks",
+    )
+    for h in plain:
+        t = by_id.get(h["task_id"], {})
+        same = all(h[k] == t.get(k) for k in t if k not in ("question", "rank"))
+        extra = h["source_task_id"] == h["task_id"] and h["partner_task_id"] is None and h["partner_ratio"] is None
+        problems.check(same and extra, "hard plain row equals its tasks row", h["task_id"])
+
+    eligible = defaultdict(list)
+    for r in rows:
+        if r["length"] >= min(VARIANT_LENGTHS) and r["case_id"] not in hard_cases:
+            eligible[r["case_id"]].append(r)
+    pick = {
+        c: min(rs, key=lambda r: hashlib.sha256(f"{SEED}:variant-row:{r['task_id']}".encode()).digest())
+        for c, rs in eligible.items()
+    }
+    pool = defaultdict(list)
+    for r in rows:
+        pool[(r["split"], r["charge"])].append(r)
+    variant_min = report["counts"]["variants"]["min_length"]
+    variants = [h for h in hard if h["variant"] != "none"]
+    per_case = Counter()
+    jobs = []
+    for v in variants:
+        tid = v["task_id"]
+        src = by_id.get(v["source_task_id"])
+        problems.check(src is not None, "variant source is a task", tid)
+        if src is None:
+            continue
+        problems.check(
+            v["split"] == src["split"] and all(v[k] == src[k] for k in INHERITED), "variant inherits its source", tid
+        )
+        problems.check(v["case_id"] not in hard_cases, "variant: source case has no plain hard row", tid)
+        problems.check(pick.get(v["case_id"], {}).get("task_id") == src["task_id"], "variant: seeded source row", tid)
+        problems.check(v["variant"] == kind_of(v["case_id"]), "variant: seeded kind", tid)
+        problems.check(v["length"] >= variant_min, "variant: minimum length", tid)
+        per_case[v["case_id"]] += 1
+        problems.check(tid == hashlib.sha1(f"{SEED}:{v['source_id']}".encode()).hexdigest()[:12], "task_id", tid)
+        problems.check(v["dp_rank"] == 0 and v["rerank_rank"] == 0 and not v["dp_solved"], "variant: filter flags", tid)
+        close = v["runner_up"] is not None and (
+            v["runner_up_matched_ions"] >= v["matched_ions"]
+            and v["runner_up_uncovered_bonds"] <= v["uncovered_bonds"]
+            and v["runner_up_intensity_fraction"] >= 0.95 * v["matched_intensity_fraction"]
+        )
+        problems.check(v["runner_up_close"] == close, "runner_up_close", tid)
+        problems.check(not composition_passes(v["answer"]), "variant: no composition guess passes", tid)
+        job = {
+            k: v[k]
+            for k in (
+                "task_id",
+                "variant",
+                "task_file",
+                "dp_top5",
+                "rerank_top5",
+                "matched_ions",
+                "matched_intensity_fraction",
+                "uncovered_bonds",
+                "alternatives_checked",
+                "runner_up",
+            )
+        }
+        job |= {"key": to_internal(v["answer"]), "source_file": src["task_file"]}
+        if v["variant"] == "sparse":
+            n = peaks_wanted(src["task_id"])
+            problems.check(
+                v["source_id"] == f"sparse:{src['source_id']}" and v["n_peaks"] == n, "variant: sparse id and N", tid
+            )
+            problems.check(v["partner_task_id"] is None and v["partner_ratio"] is None, "variant: partner", tid)
+            job["n"] = n
+        else:
+            partner = by_id.get(v["partner_task_id"])
+            problems.check(partner is not None, "variant: partner is a task", tid)
+            if partner is None:
+                continue
+            problems.check(
+                v["source_id"] == f"coisolated:{src['source_id']}+{partner['source_id']}",
+                "variant: co-isolated id",
+                tid,
+            )
+            problems.check(v["partner_ratio"] == ratio_wanted(src["task_id"]), "variant: partner ratio", tid)
+            problems.check(partner["split"] == src["split"], "variant: partner in the same split", tid)
+            problems.check(partner["group_id"] != src["group_id"], "variant: partner in another group", tid)
+            problems.check(
+                partner["charge"] == src["charge"] and in_window(partner["precursor_mz"], src["precursor_mz"]),
+                "variant: partner in the isolation window",
+                tid,
+            )
+            problems.check(
+                abs(mass_of(to_internal(partner["answer"])) - mass_of(to_internal(src["answer"])))
+                > PARTNER_PPM * (mass_of(to_internal(src["answer"])) + WATER),
+                "variant: partner mass differs by more than 10 ppm",
+                tid,
+            )
+            candidates = sorted(
+                (
+                    p
+                    for p in pool[(src["split"], src["charge"])]
+                    if in_window(p["precursor_mz"], src["precursor_mz"])
+                    and p["group_id"] != src["group_id"]
+                    and abs(p["precursor_mass"] - src["precursor_mass"]) > PARTNER_PPM * src["precursor_mass"]
+                ),
+                key=lambda p: hashlib.sha256(f"{SEED}:partner:{src['task_id']}:{p['task_id']}".encode()).digest(),
+            )
+            problems.check(
+                partner["task_id"] in [p["task_id"] for p in candidates[:PARTNER_TRIES]], "variant: partner order", tid
+            )
+            job |= {"ratio": v["partner_ratio"], "partner_file": partner["task_file"]}
+            job["partner_key"] = to_internal(partner["answer"])
+        if not quick or v["split"] == "test":
+            jobs.append(job)
+    problems.check(not per_case or max(per_case.values()) == 1, "one variant per case")
+    guessed = mass_bin_passes(rows, only=variants)
+    problems.check(not guessed, "variant: mass-bin prior passes none", str(sorted(guessed)[:3]))
+
+    sweep = report["counts"]["variants"]["by_min_length"]
+    for n in VARIANT_LENGTHS:
+        for split in SPLITS:
+            for kind in KINDS:
+                cases = sum(r["split"] == split and kind_of(c) == kind and r["length"] >= n for c, r in pick.items())
+                problems.check(sweep[str(n)][split][kind]["cases"] == cases, "report variant sweep: cases", f"{n}")
+                if n >= variant_min:
+                    kept = sum(v["split"] == split and v["variant"] == kind and v["length"] >= n for v in variants)
+                    problems.check(sweep[str(n)][split][kind]["kept"] == kept, "report variant sweep: kept", f"{n}")
+    test_rows = {n: sum(sweep[str(n)]["test"][k]["kept"] for k in KINDS) for n in VARIANT_LENGTHS}
+    problems.check(
+        (test_rows[variant_min] >= VARIANT_TEST_ROWS or variant_min == min(VARIANT_LENGTHS))
+        and all(test_rows[n] < VARIANT_TEST_ROWS for n in VARIANT_LENGTHS if n > variant_min),
+        "variant length is the largest leaving 1,000 test rows",
+    )
+    for split in SPLITS:
+        stats = report["configs"]["hard"][split]["by_variant"]
+        found = Counter(h["variant"] for h in hard if h["split"] == split)
+        problems.check(stats == dict(sorted(found.items())), "report variant counts", split)
+    return jobs
 
 
 def load_scoring(root: Path):
@@ -804,16 +1148,10 @@ def main() -> int:
         expected = sorted(members, key=lambda r: hashlib.sha256(f"{SEED}:rank:{r['task_id']}".encode()).hexdigest())
         problems.check([r["task_id"] for r in expected] == [r["task_id"] for r in members], "seeded order", split)
         problems.check([r["rank"] for r in members] == list(range(len(members))), "rank values", split)
-        hard = [r["task_id"] for r in members if r["hard"]]
-        problems.check([r["task_id"] for r in configs["hard"][split]] == hard, "hard is the hard-flag subset", split)
-        problems.check(
-            all(
-                h == {k: v for k, v in t.items() if k != "split"}
-                for h, t in zip(configs["hard"][split], [r for r in members if r["hard"]])
-            ),
-            "hard rows equal tasks rows",
-            split,
-        )
+        hard = configs["hard"][split]
+        expected = sorted(hard, key=lambda r: hashlib.sha256(f"{SEED}:hard-rank:{r['task_id']}".encode()).hexdigest())
+        problems.check([r["task_id"] for r in expected] == [r["task_id"] for r in hard], "hard seeded order", split)
+        problems.check([r["rank"] for r in hard] == list(range(len(hard))), "hard rank values", split)
         for config in CONFIGS:
             stats = report["configs"][config][split]
             n = len(configs[config][split])
@@ -840,6 +1178,9 @@ def main() -> int:
         and all(sweep[str(n)]["test"]["hard"] < 1000 for n in HARD_SWEEP if n > HARD_MIN_LENGTH),
         "hard length is the largest leaving 1,000 test tasks",
     )
+
+    variant_jobs = hard_checks(work, report, rows, configs, problems, args.quick)
+    print(f"hard checks done ({time.time() - started:.0f}s)", flush=True)
 
     # uniqueness, evidence, runner-up and de novo flags
     jobs = []
@@ -873,20 +1214,29 @@ def main() -> int:
                 },
             }
         )
-    with ProcessPoolExecutor(args.workers) as pool:
+    with ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
         for k, found in enumerate(pool.map(unique_check, jobs, chunksize=64)):
             problems.check(not found, "uniqueness, evidence and de novo flags", "; ".join(found))
             if (k + 1) % 20000 == 0:
                 print(f"uniqueness {k + 1}/{len(jobs)} ({time.time() - started:.0f}s)", flush=True)
     print(f"uniqueness re-run on {len(jobs)} rows ({time.time() - started:.0f}s)", flush=True)
+    with ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
+        for found in pool.map(variant_check, variant_jobs, chunksize=16):
+            problems.check(not found, "variant: file, coverage, filters and strict best", "; ".join(found))
+    print(f"variant rules re-run on {len(variant_jobs)} rows ({time.time() - started:.0f}s)", flush=True)
 
     scoring = load_scoring(Path(__file__).resolve().parents[2])
     for r in rows:
         if not args.quick or r["split"] == "test":
             scorer_checks(scoring, r, problems)
+    for split in SPLITS:
+        for r in configs["hard"][split]:
+            if r["variant"] != "none" and (not args.quick or split == "test"):
+                gold = scoring.score_sequence(f"Answer: {r['answer']}", r["answer"], r["precursor_mz"], r["charge"])
+                problems.check(gold.reward == 1.0, "scorer: gold (variant rows)", r["task_id"])
 
     if not args.no_source:
-        with ProcessPoolExecutor(args.workers) as pool:
+        with ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
             for result in pool.map(check_source_file, [str(work)] * len(tags), tags):
                 for p in result["problems"]:
                     problems.check(False, "source", p)

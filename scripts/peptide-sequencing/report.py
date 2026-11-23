@@ -9,7 +9,8 @@
 For each run directory (one containing ``traces.jsonl``) it prints the run as a whole (in bold) and, when they occur,
 the tasks by what the two cheap filter programs of the dataset find: ``program top-1`` (``dp_rank`` 1), ``program
 top-5`` (ranks 2 to 5), ``re-ranker top-5 only`` (``dp_rank`` 0, ``rerank_rank`` 1 to 5), ``both miss, short`` (both 0,
-peptide shorter than the ``hard`` cutoff) and ``hard`` (the rows of the ``hard`` config). A row gives the tasks, peptides (``case_id``) and finished rollouts, the pass rate (the chance one rollout
+peptide shorter than the ``hard`` cutoff) and the rows of the ``hard`` config by kind: ``hard, plain``, ``hard,
+sparse`` and ``hard, co-isolated`` (``variant``). A row gives the tasks, peptides (``case_id``) and finished rollouts, the pass rate (the chance one rollout
 passes) with a 95% interval, and three observability columns that never enter the reward: the share of replies with
 the key's length, the mean residue identity (the share of positions equal to the key, 0 when the length differs) and
 the share whose mass fits the precursor within 20 ppm, then the share of replies that could be parsed and the number
@@ -47,7 +48,9 @@ TIERS = (
     ("program top-5", lambda d: 2 <= d["dp_rank"] <= 5),
     ("re-ranker top-5 only", lambda d: d["dp_rank"] == 0 and d.get("rerank_rank", 0) > 0),
     ("both miss, short", lambda d: d["dp_rank"] == 0 and d.get("rerank_rank", 0) == 0 and not d.get("hard", False)),
-    ("hard", lambda d: d.get("hard", False)),
+    ("hard, plain", lambda d: d.get("hard", False) and d.get("variant", "none") == "none"),
+    ("hard, sparse", lambda d: d.get("variant") == "sparse"),
+    ("hard, co-isolated", lambda d: d.get("variant") == "coisolated"),
 )
 
 
