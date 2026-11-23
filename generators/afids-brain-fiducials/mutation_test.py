@@ -12,16 +12,18 @@
 
     uv run generators/afids-brain-fiducials/mutation_test.py --work-dir ~/afids-build
 
-A validator that passes everything proves nothing. This plants 26 faults in ``<work-dir>/mutant`` (a copy of the
-built dataset whose test shard and ``build_report.json`` are altered), runs ``validate_dataset.py`` on it, and exits
-non-zero unless the validator reports each fault. Seven target this build's rules: the placements the ground truth
-leaves out (dropped from a row's list, counted against a rater, kept in a tolerance, missing from the report), the
-image-derived head centroid, and the per-source and seed-varied shape priors of the guessable-case filter.
+A validator that passes everything proves nothing. This plants 29 faults in ``<work-dir>/mutant`` (a copy of the
+built dataset whose shards and ``build_report.json`` are altered), runs ``validate_dataset.py`` on it, and exits
+non-zero unless the validator reports each fault. Among them: the placements the ground truth leaves out (dropped from
+a row's list, counted against a rater, kept in a tolerance, missing from the report), the image-derived head centroid,
+the per-source shape priors of the guessable-case filter, and the split (one subject in both splits, a train subject
+moved to test, a validation shard added, the report's split candidates changed).
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import io
 import json
@@ -36,6 +38,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 SALT = "afids-brain-fiducials-v1"
+SPLITS = ("train", "test")
 
 
 def npy(volume: np.ndarray) -> bytes:
@@ -164,35 +167,57 @@ def plant(rows: list[dict]) -> list[tuple[str, str]]:
     rows.append(dict(rows[-1]) | {"rank": len(rows)})
     faults.append(("a task copied twice", re.escape(rows[-1]["source_id"]) + ": appears 2 times"))
 
-    rows[1]["rank"], rows[2]["rank"] = rows[2]["rank"], rows[1]["rank"]
-    faults.append(("rank: two ranks swapped", "test: ranks are not 0..n-1 in order"))
+    test = [r for r in rows if r["split"] == "test"]
+    test[1]["rank"], test[2]["rank"] = test[2]["rank"], test[1]["rank"]
+    faults.append(("rank: two test ranks swapped", "test: ranks are not 0..n-1 in order"))
+
+    row = next(r for r in rows if r["split"] == "test" and id(r) not in used)
+    used.add(id(row))
+    rows.append(dict(row) | {"split": "train", "rank": sum(r["split"] == "train" for r in rows)})
+    faults.append(("one subject in both splits", re.escape(row["source_id"]) + r": subject in more than one split"))
+
+    row = pick()
+    assert row["split"] == "train"
+    row["split"] = "test"
+    row["rank"] = sum(r["split"] == "test" for r in rows) - 1
+    fault("a train subject moved to test", row, "in test, but the split rule puts")
     return faults
 
 
-def plant_report(path: Path, rows: list[dict]) -> list[tuple[str, str]]:
-    """Corrupt ``build_report.json`` (and the test rows): two guessable subjects are restored as tasks (one that a
-    global shape passes, one that only a per-source shape passes), another exclusion loses its entry without its row
-    coming back, one subject's recorded best blind shape changes, and the left-out placements vanish."""
+def plant_report(path: Path, rows: list[dict], planted: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Corrupt ``build_report.json`` (and the rows): the per-source-guessable subject is restored as a task in its own
+    split with its exclusion entry removed, a kept subject's row vanishes without an exclusion entry, one subject's
+    recorded best blind shape changes, the left-out placements vanish and the split candidates change."""
     report = json.loads(path.read_text())
     blind = [e for e in report["excluded"] if e["reasons"][0].startswith("blind")]
     source_only = next(e for e in blind if "_source_" in e["reasons"][0])
-    restored, dropped = [e for e in blind if e is not source_only][:2]
-    report["excluded"] = [e for e in report["excluded"] if e not in (restored, dropped, source_only)]
-    faults = []
-    for entry, name in ((restored, "a blind-guessable subject"), (source_only, "a per-source-guessable subject")):
-        sid = entry["source_id"]
-        task = hashlib.sha1(f"{SALT}:{sid}".encode()).hexdigest()[:12]
-        extra = {"source_id": sid, "group_id": sid, "case_id": sid, "task_id": task, "rank": len(rows)}
-        rows.append(dict(rows[5]) | extra)
-        faults.append((f"{name} restored as a task", re.escape(task) + ": a blind shape passes this task"))
+    report["excluded"] = [e for e in report["excluded"] if e is not source_only]
+    sid = source_only["source_id"]
+    split = report["blind_best"][sid]["split"]
+    task = hashlib.sha1(f"{SALT}:{sid}".encode()).hexdigest()[:12]
+    template = next(r for r in rows if r["split"] == split and r["source_id"].split("/")[0] == sid.split("/")[0])
+    extra = {"source_id": sid, "group_id": sid, "case_id": sid, "task_id": task, "split": split}
+    rows.append(dict(template) | extra | {"rank": sum(r["split"] == split for r in rows)})
+    faults = [("a per-source-guessable subject restored as a task", re.escape(task) + ": a blind shape passes")]
+    gone = next(
+        r
+        for r in rows
+        if r["split"] == "test"
+        and not any(
+            re.escape(r["task_id"]) in pattern or re.escape(r["source_id"]) in pattern for _, pattern in planted
+        )
+    )
+    rows.remove(gone)
     changed = sorted(report["blind_best"])[0]
     report["blind_best"][changed]["n_within"] -= 1
     report["left_out_placements"] = {}
+    report["split_candidates"]["test"] = report["split_candidates"]["test"][1:]
     path.write_text(json.dumps(report))
     return faults + [
-        ("an exclusion entry removed", re.escape(dropped["source_id"]) + ": missing from the dataset without a reason"),
+        ("a kept subject removed", re.escape(gone["source_id"]) + ": missing from the dataset without a reason"),
         ("report: one subject's best blind shape lowered", re.escape(changed) + ": report blind_best"),
         ("report: left-out placements removed", "report: left_out_placements differ"),
+        ("report: split candidates changed", "report: split_candidates differ from the split rule"),
     ]
 
 
@@ -207,12 +232,24 @@ def main() -> int:
     (mutant / "tasks").mkdir(parents=True)
     for name in ("README.md", "build_report.json"):
         shutil.copy(source / name, mutant / name)
-    (shard,) = sorted((source / "tasks").glob("test-*.parquet"))
-    schema = pq.read_schema(shard)
-    rows = pq.read_table(shard).to_pylist()
+    rows, schema = [], None
+    for split in SPLITS:
+        (shard,) = sorted((source / "tasks").glob(f"{split}-*.parquet"))
+        schema = pq.read_schema(shard)
+        rows += [r | {"split": split} for r in pq.read_table(shard).to_pylist()]
     faults = plant(rows)
-    faults += plant_report(mutant / "build_report.json", rows)
-    pq.write_table(pa.Table.from_pylist(rows, schema=schema), mutant / "tasks" / shard.name)
+    faults += plant_report(mutant / "build_report.json", rows, faults)
+    for split in SPLITS:
+        part = [{k: v for k, v in r.items() if k != "split"} for r in rows if r["split"] == split]
+        pq.write_table(pa.Table.from_pylist(part, schema=schema), mutant / "tasks" / f"{split}-00000-of-00001.parquet")
+    validation = [{k: v for k, v in rows[3].items() if k != "split"} | {"rank": 0}]
+    pq.write_table(
+        pa.Table.from_pylist(validation, schema=schema), mutant / "tasks" / "validation-00000-of-00001.parquet"
+    )
+    faults.append(("a validation shard with one row", "dataset: expected one test and one train shard only"))
+    del rows, validation, part  # the validator renders 72 volumes; free the task bytes held here first
+    gc.collect()
+    pa.default_memory_pool().release_unused()
 
     validator = Path(__file__).with_name("validate_dataset.py")
     result = subprocess.run(
@@ -221,6 +258,7 @@ def main() -> int:
         text=True,
     )
     output = result.stdout + result.stderr
+    (mutant / "validator_output.txt").write_text(output)
     missed = [name for name, pattern in faults if not re.search(pattern, output)]
     for name, _ in faults:
         print(("MISSED " if name in missed else "caught ") + name)
@@ -228,6 +266,7 @@ def main() -> int:
         print("the validator exited 0 on a corrupted dataset")
         return 1
     if missed:
+        print("validator output (last lines):\n" + "\n".join(output.splitlines()[-15:]))
         print(f"{len(missed)} of {len(faults)} faults missed")
         return 1
     print(f"all {len(faults)} faults caught")

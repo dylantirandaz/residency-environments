@@ -1,6 +1,6 @@
 # OpenAI models in Codex, their own harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/afids-brain-fiducials/codex.toml -m openai/gpt-6-luna -n 69
-# The 69 tasks are the whole evaluation set (split `test`, config `strict`). Until the dataset is on the Hub, add
+#   uv run eval @ configs/afids-brain-fiducials/codex.toml -m openai/gpt-6-luna -n 36
+# The 36 tasks are the whole test split (config `strict`). Until the dataset is on the Hub, add
 # --env.taskset.dataset <local build directory>.
 # Same runtime egress policy as claude_code.toml; see the environment README for the DNS caveat.
 # Default concurrency is 4.

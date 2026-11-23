@@ -2,7 +2,7 @@
 
 An agent gets one T1-weighted brain MRI volume and must place 32 anatomical fiducials in it: small, well-defined points such as the anterior and posterior commissures, the mammillary bodies, the corners of the lateral ventricles and the tips of the temporal and occipital horns. The fiducials are the AFIDs set ([Lau et al. 2019](https://doi.org/10.1002/hbm.24693)), placed by trained raters on two open datasets on OpenNeuro, LHSCPD ([ds004471](https://doi.org/10.18112/openneuro.ds004471.v1.0.1)) and SNSX ([ds004470](https://doi.org/10.18112/openneuro.ds004470.v1.0.1)), described by [Taha et al. 2023](https://doi.org/10.1038/s41597-023-02330-9).
 
-**This is an evaluation set.** Only 72 subjects with AFIDs annotations have openly redistributable images (the HCP and OASIS AFIDs sets need data-use agreements), far too few to train on. All 69 tasks are in the `test` split; there is no train or validation split, and asking the taskset for one fails with a message that says so.
+The 71 tasks are split by subject into `train` (35 tasks) and `test` (36 tasks), with half of each source's subjects in each and no validation split; asking the taskset for any other split fails with a message naming the two. `test` is the benchmark.
 
 Each task is one subject. The volume is the NumPy file `brain_t1.npy` in the sandbox: uint8, 150 x 200 x 160 voxels of 1 mm, on a grid aligned with the scanner axes, with axis 0 towards the patient's right, axis 1 anterior and axis 2 superior. The prompt is text only. The agent ends its reply with `Answer: {"AC": [i, j, k], "PC": [i, j, k], ...}`, one JSON object that gives every fiducial's position in voxels of the array. A fiducial counts when it lies within its tolerance (3 to 7.5 mm) of the key, the mean of the raters' placements (5 raters for LHSCPD, 3 for SNSX; in 3 SNSX subjects one outlying placement is left out of the mean, as the prompt says without naming them). The reward is 1 only when all 32 count, else 0. One task is one volume with one answer.
 
@@ -53,7 +53,7 @@ Answer: {"AC": [i, j, k], "PC": [i, j, k], ..., "LOSF": [i, j, k]}
 
 A second text part follows it: "The volume is saved as brain_t1.npy in the working directory (load it with numpy.load). Python 3 has Pillow and NumPy installed. The sandbox has no network." The definitions quote the placement notes of the [AFIDs protocol](https://github.com/afids/afids/blob/d598f72a0449483dfcab6d810bb7994ce8e6b3ec/protocol.md) (MIT licence, Copyright (c) 2018 JC Lau). Left-side fiducials, which the protocol gives as "As in" or "Like in" the right side, repeat the right-side notes with "right" changed to "left". Ten right-side or midline notes differ from the protocol's words, and the builder checks that every other note appears word for word in the pinned protocol.
 
-Two of them are departures from the verbatim protocol that restate its meaning in this array's anatomical terms, made after a 12-task pilot missed both points on every case in the same direction:
+Two of them are departures from the verbatim protocol that restate its meaning in this array's anatomical terms:
 
 - RVOH (and LVOH, which repeats it): the protocol's "Defined on ventral/inferior portion of last visible coronal slice with occipital horn" becomes "Defined on ventral/inferior portion of the most posterior coronal slice on which the occipital horn is visible". "Last" depends on the direction one scrolls, and axis 1 of the array increases anteriorly. Every rater, in both datasets, placed these points at the posterior tip of the occipital horn, as the protocol's figure does; the pilot placed them 19 to 29 mm further forward.
 - PMJ: "(ventral here means inferior: the point lies inside the brainstem on the midline, not on its anterior surface)" is added after "choose the ventral/inferior/pontine side of the junction using the sagittal and coronal views". The protocol uses "ventral/inferior" for the inferior direction (as in its VOH and RALTH notes), but in the brainstem ventral usually means anterior. The raters put the point 3 to 8 mm behind the anterior surface of the brainstem, and the protocol's figure shows it inside the brainstem in all three views; the pilot placed it on the anterior surface, 8 mm forward.
@@ -68,27 +68,29 @@ There is one config, `strict`: reward 1 only when all 32 fiducials lie within to
 
 | Config   | Split | Tasks | Subjects | LHSCPD | SNSX |
 | -------- | ----- | ----: | -------: | -----: | ---: |
-| `strict` | test  |    69 |       69 |     37 |   32 |
+| `strict` | train |    35 |       35 |     19 |   16 |
+| `strict` | test  |    36 |       36 |     20 |   16 |
 
-Every subject has one task, so tasks, cases and subjects coincide. The benchmark is all 69 tasks (`-n 69`, the `num_examples` in `pyproject.toml`). The source dataset is never shown to the agent, though the prompt's rater count (3 or 5) and the look of the volume tell them apart.
+Every subject has one task, so tasks, cases and subjects coincide. The benchmark is the 36 test tasks (`-n 36`, the `num_examples` in `pyproject.toml`); the train split is for training, and no subject is in both. The source dataset is never shown to the agent, though the prompt's rater count (3 or 5) and the look of the volume tell them apart.
 
 - **Sources.** OpenNeuro ds004471 (LHSCPD: 40 patients with Parkinson's disease before deep brain stimulation surgery, 1.5 T gadolinium-enhanced T1w, 5 raters) and ds004470 (SNSX: 32 healthy participants, 7 T MP2RAGE T1w, 3 of 9 raters per subject), both at snapshot 1.0.1. Each snapshot's commit and file list are pinned, and every downloaded file is checked against the checksum the snapshot records. The AFIDs files are 3D Slicer `.fcsv` markups in scanner RAS coordinates, read by their fiducial number because rows are often out of order.
 - **Licence.** OpenNeuro lists both datasets as CC0; the [afids-data](https://github.com/afids/afids-data) README releases the LHSCPD and SNSX images and annotations under CC BY 4.0. The dataset is released under CC BY 4.0 with attribution, and the card records both statements.
 - **Key.** The released ground truth (`derivatives/afids_groundtruth`), the mean of the subject's raters. It equals the plain mean of the rater files within 1e-13 mm except for 4 ventral occipital horn points in 3 SNSX subjects (C016, C027, C031), where the authors left one rater's outlying placement (22 to 28 mm from the other two raters' points) out of the mean, which moves the key 7 to 9 mm from the plain mean of the three rater files; the row column `key_differs_from_rater_mean` lists them and `rater_left_out` names the left-out placements. The prompt says that in a few cases an outlying placement was left out of the mean, without naming which. The `answer` column gives the key to 0.1 voxel.
 - **Volume.** Each image is resampled to 1 mm voxels on a grid aligned with the scanner axes (trilinear) and cropped to 150 x 200 x 160 voxels from the image alone: left-right and front-back centred on the head-mask centroid of the top 120 mm, top edge 10 mm above the vertex. The smallest distance from any key to the crop edge is 21 voxels. Grey levels map the 1st and 99th percentile inside the head mask eroded by 12 mm (mostly brain) to 0 and 255, which keeps grey and white matter, the ventricles and the temporal horns visible on the gadolinium LHSCPD scans; scalp fat and enhanced vessels saturate. Nothing is drawn on the volumes. The file is a plain `.npy` (no pickle) of 4.8 MB, larger than the 1 MB guideline for data-file tasks; a 3D volume at 1 mm cannot be smaller without losing the structures the fiducials sit on.
-- **Tolerances.** For each fiducial, the 95th percentile of the distance between one rater and the mean of the subject's other raters, over all 296 rater-subject pairs of the 72 subjects, rounded up to 0.5 mm with a 3 mm floor (table below). The 4 placements the ground truth leaves out are left out here as well, and are not part of any other rater's comparison mean. With them, RVOH would get 5.5 mm and LVOH 8.5 mm; without them they get 5.0 mm and 6.0 mm.
+- **Tolerances.** For each fiducial, the 95th percentile of the distance between one rater and the mean of the subject's other raters, over all 296 rater-subject pairs of the 72 subjects (both splits), rounded up to 0.5 mm with a 3 mm floor (table below). The 4 placements the ground truth leaves out are left out here as well, and are not part of any other rater's comparison mean. With them, RVOH would get 5.5 mm and LVOH 8.5 mm; without them they get 5.0 mm and 6.0 mm.
 - **Near duplicates.** Every pair of crops is phase-correlated and every pair of centred key shapes compared. The highest phase peak between two subjects is 0.117 (threshold 0.35) and the closest key shapes differ by 2.9 mm RMS, so nothing is removed.
-- **Guessable cases are dropped.** Leave one subject out: the mean shape, the median shape and k-means shapes (k = 3 and 5, 5 seeds each) of the other subjects' keys, learnt from every other subject and again from the other subjects of the same source (the prompt's rater count tells the agent the source). Each is placed in three frames that come from the image alone: crop coordinates (the crop is placed from the image), offsets from the head-mask centroid inside the crop, and offsets from the head-mask centroid of the top 120 mm of the stored volume, which the agent can compute itself. That is 252 shapes per case. A case goes when any of them puts all 32 fiducials within tolerance.
+- **Split.** By subject, before the guessable-case filter: within each source the subjects are ordered by a salted hash of the subject id and the first half (rounded down) goes to `test`, the rest to `train` (LHSCPD 20 and 20, SNSX 16 and 16). Every subject has one task.
+- **Guessable cases are dropped.** Shape priors are learnt from the train subjects' keys only: a test case is scored with the shapes of all train subjects, a train case with those of the other train subjects (cross-fitted, leave one subject out within train). The priors are the mean shape, the median shape and k-means shapes (k = 3 and 5, 5 seeds each), learnt from all those subjects and again from those of the case's source (the prompt's rater count tells the agent the source). Each is placed in three frames that come from the image alone: crop coordinates (the crop is placed from the image), offsets from the head-mask centroid inside the crop, and offsets from the head-mask centroid of the top 120 mm of the stored volume, which the agent can compute itself. That is 252 shapes per case. A case goes when any of them puts all 32 fiducials within tolerance.
 
-| Step                                                                            | Removed | Left |
-| ------------------------------------------------------------------------------- | ------: | ---: |
-| Subjects with a T1w image and AFIDs files (ds004471 40, ds004470 32)            |         |   72 |
-| A key or rater point outside the crop                                           |       0 |      |
-| Near duplicates (same scan or same annotation)                                  |       0 |      |
-| A blind shape puts all 32 within tolerance (ds004471 sub-131, sub-138, sub-150) |       3 |      |
-| Tasks                                                                           |         |   69 |
+| Step                                                                 | Removed | Left |
+| -------------------------------------------------------------------- | ------: | ---: |
+| Subjects with a T1w image and AFIDs files (ds004471 40, ds004470 32) |         |   72 |
+| A key or rater point outside the crop                                |       0 |      |
+| Near duplicates (same scan or same annotation)                       |       0 |      |
+| A blind shape puts all 32 within tolerance (ds004471 sub-131, train) |       1 |      |
+| Tasks (train 35, test 36)                                            |         |   71 |
 
-The dataset card and `build_report.json` carry every count, the pinned snapshots and protocol, the SHA-256 of every source image, the tolerances, the k sweep, each subject's best blind shape, the left-out placements, every excluded subject with its reason and the subject list. How the dataset is built and checked: [`generators/afids-brain-fiducials`](../../generators/afids-brain-fiducials).
+The dataset card and `build_report.json` carry every count, the pinned snapshots and protocol, the SHA-256 of every source image, the tolerances, the k sweep, each subject's best blind shape, the left-out placements, every excluded subject with its reason and the subject list of each split. How the dataset is built and checked: [`generators/afids-brain-fiducials`](../../generators/afids-brain-fiducials).
 
 ## Run
 
@@ -99,15 +101,15 @@ uv pip install -e ./environments/afids-brain-fiducials
 # until the dataset is on the Hub, add --env.taskset.dataset <build dir> to each eval
 # quick check: 1 task, 2 attempts
 uv run --no-sync eval @ configs/afids-brain-fiducials/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high -n 1 -r 2
-# full evaluation: start the image relay (see pi.toml), then all 69 tasks, five attempts each
+# full evaluation: start the image relay (see pi.toml), then all 36 test tasks, five attempts each
 uv run scripts/midog-mitosis/jpeg_proxy.py &
-uv run --no-sync eval @ configs/afids-brain-fiducials/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high -n 69 -r 5 \
+uv run --no-sync eval @ configs/afids-brain-fiducials/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high -n 36 -r 5 \
   --client.base-url http://127.0.0.1:8899/api/v1
 uv run scripts/afids-brain-fiducials/report.py outputs/<run-dir>   # pass rates with 95% intervals
 uv run --no-sync validate --taskset.id afids-brain-fiducials --only-gold  # every expected answer scores 1 (starts sandboxes, needs PRIME_API_KEY)
 ```
 
-[`pi.toml`](../../configs/afids-brain-fiducials/pi.toml) gives each attempt an 8 GB sandbox and reruns it, up to twice, if the infrastructure fails. It keeps midog-mitosis's image relay, which re-encodes every image that is not already JPEG as JPEG: the prompt has no image, but Pi resends every image the agent has opened on every turn, the provider rejects requests with more than about 24 MB of images, and an agent placing 32 points in a 3D volume by eye renders and opens many slices, often as PNG. [`claude_code.toml`](../../configs/afids-brain-fiducials/claude_code.toml) and [`codex.toml`](../../configs/afids-brain-fiducials/codex.toml) run Claude and OpenAI models in their own harnesses. Recorded but not rewarded: `fiducials/answered` (the answer was one JSON object), `fiducials/n_valid` (fiducials given once as three finite numbers), `fiducials/n_within`, `fiducials/n_within_midline` (of the 10 midline fiducials) and `fiducials/mean_error_mm` over the usable fiducials (300 when there are none). Taskset options (`--env.taskset.*`): `dataset`, `revision`, `config` (`strict` only), `split` (`test` only). The task data carries the volume compressed with zlib and encoded as text, 3.9 MB per task on average (5.2 MB at most, against 6.4 MB for the uncompressed file in base64), and the framework writes the task data into every group record and into each of its traces, so a full run of 69 tasks with 5 attempts writes about 1.6 GB of traces. Don't evaluate a model trained on these subjects.
+[`pi.toml`](../../configs/afids-brain-fiducials/pi.toml) gives each attempt an 8 GB sandbox and reruns it, up to twice, if the infrastructure fails. It keeps midog-mitosis's image relay, which re-encodes every image that is not already JPEG as JPEG: the prompt has no image, but Pi resends every image the agent has opened on every turn, the provider rejects requests with more than about 24 MB of images, and an agent placing 32 points in a 3D volume by eye renders and opens many slices, often as PNG. [`claude_code.toml`](../../configs/afids-brain-fiducials/claude_code.toml) and [`codex.toml`](../../configs/afids-brain-fiducials/codex.toml) run Claude and OpenAI models in their own harnesses. Recorded but not rewarded: `fiducials/answered` (the answer was one JSON object), `fiducials/n_valid` (fiducials given once as three finite numbers), `fiducials/n_within`, `fiducials/n_within_midline` (of the 10 midline fiducials) and `fiducials/mean_error_mm` over the usable fiducials (300 when there are none). Taskset options (`--env.taskset.*`): `dataset`, `revision`, `config` (`strict` only), `split` (`train` or `test`, default `test`). The task data carries the volume compressed with zlib and encoded as text, 3.9 MB per task on average (5.2 MB at most, against 6.4 MB for the uncompressed file in base64), and the framework writes the task data into every group record and into each of its traces, so a full run of the 36 test tasks with 5 attempts writes about 0.8 GB of traces. Train only on `train`; the test subjects must stay unseen.
 
 ## Scoring
 
@@ -123,58 +125,63 @@ uv run --no-sync validate --taskset.id afids-brain-fiducials --only-gold  # ever
 
 ## Choosing k
 
-Pass@5 of each policy at each threshold k, leave one subject out, on the 72 subjects before the guessable-case filter (measuring after it would be circular). Blind: the mean shape and four k-means shapes of every other subject in crop coordinates (`crop`), on the head-mask centroid inside the crop (`head`) or on the head-mask centroid of the stored volume (`volume head`); per source: the same shapes learnt from the subjects of the case's source, the highest of the three frames. Oracle: the shapes of every other subject placed on the case's true fiducial centroid or true AC. Human: one rater against the mean of the subject's other raters, over all rater-subject pairs. The rule needs blind at most 1%, oracle at most 5% and human above 50%.
+Pass@5 of each policy at each threshold k on the 72 subjects before the guessable-case filter (measuring after it would be circular), with the filter's priors: the train subjects' keys for a test case, the other train subjects' keys for a train case. Blind: the mean shape and four k-means shapes in crop coordinates (`crop`), on the head-mask centroid inside the crop (`head`) or on the head-mask centroid of the stored volume (`volume head`); per source: the same shapes learnt from the subjects of the case's source, the highest of the three frames. Oracle: the same shapes placed on the case's true fiducial centroid or true AC. Human: one rater against the mean of the subject's other raters, over all rater-subject pairs. The rule needs blind at most 1% and oracle at most 5%, on all subjects and on the test subjects alone, and human above 50%. The table shows all subjects; the test-only rates are in `build_report.json` (`test_pass5`).
 
 | k   | Blind crop | Blind head | Blind volume head | Blind per source | Oracle centroid | Oracle AC | Human | Meets rule |
 | --- | ---------- | ---------- | ----------------- | ---------------- | --------------- | --------- | ----- | ---------- |
-| 24  | 20.8%      | 16.7%      | 18.1%             | 27.8%            | 79.2%           | 47.2%     | 98.0% | no         |
-| 25  | 16.7%      | 9.7%       | 12.5%             | 19.4%            | 68.1%           | 43.1%     | 97.0% | no         |
-| 26  | 11.1%      | 9.7%       | 9.7%              | 13.9%            | 59.7%           | 37.5%     | 97.0% | no         |
-| 27  | 9.7%       | 8.3%       | 6.9%              | 9.7%             | 55.6%           | 33.3%     | 96.6% | no         |
-| 28  | 6.9%       | 4.2%       | 6.9%              | 6.9%             | 38.9%           | 25.0%     | 95.3% | no         |
-| 29  | 4.2%       | 1.4%       | 2.8%              | 5.6%             | 33.3%           | 20.8%     | 91.9% | no         |
-| 30  | 2.8%       | 1.4%       | 1.4%              | 4.2%             | 22.2%           | 6.9%      | 88.2% | no         |
-| 31  | 1.4%       | 1.4%       | 0.0%              | 1.4%             | 9.7%            | 4.2%      | 76.4% | no         |
-| 32  | 1.4%       | 0.0%       | 0.0%              | 0.0%             | 1.4%            | 0.0%      | 49.7% | no         |
+| 24  | 22.2%      | 19.4%      | 16.7%             | 23.6%            | 73.6%           | 56.9%     | 98.0% | no         |
+| 25  | 15.3%      | 16.7%      | 13.9%             | 15.3%            | 62.5%           | 41.7%     | 97.0% | no         |
+| 26  | 15.3%      | 13.9%      | 11.1%             | 12.5%            | 59.7%           | 37.5%     | 97.0% | no         |
+| 27  | 9.7%       | 11.1%      | 8.3%              | 9.7%             | 48.6%           | 26.4%     | 96.6% | no         |
+| 28  | 4.2%       | 6.9%       | 5.6%              | 6.9%             | 36.1%           | 19.4%     | 95.3% | no         |
+| 29  | 1.4%       | 4.2%       | 5.6%              | 4.2%             | 25.0%           | 12.5%     | 91.9% | no         |
+| 30  | 0.0%       | 1.4%       | 2.8%              | 4.2%             | 16.7%           | 8.3%      | 88.2% | no         |
+| 31  | 0.0%       | 1.4%       | 0.0%              | 1.4%             | 4.2%            | 5.6%      | 76.4% | no         |
+| 32  | 0.0%       | 0.0%       | 0.0%              | 0.0%             | 0.0%            | 1.4%      | 49.7% | no         |
 
-At k = 31 the centroid-anchored prior still passes 9.7% and the blind priors up to 1.4%. At k = 32 the pass@5 blind priors fall to 1.4% (crop frame) and 0%; the guessable-case filter, which tries many more shapes, then dropped 3 subjects. The human reference, at 49.7%, sits just under the bar, so no k meets every part of the rule and the environment ships the strictest threshold. The builder raises an error if a rebuild ever finds a k below 32 that qualifies.
+At k = 31 the AC-anchored prior passes 5.6% of all subjects (the centroid-anchored one 4.2%) and the blind priors up to 1.4%. At k = 32 the blind priors fall to 0.0% and the AC-anchored prior to 1.4%; the guessable-case filter, which tries many more shapes, then dropped 1 subject. The human reference, at 49.7%, sits just under the bar, so no k meets every part of the rule and the environment ships the strictest threshold. The builder raises an error if a rebuild ever finds a k below 32 that qualifies.
 
 ## Baselines
 
-In a 12-task pilot on the previous prompt (before the RVOH, LVOH and PMJ wording fixes above), an agent passed 0 of 12, with a median of 19 of 32 fiducials within tolerance (16 to 24), about the level of a blind shape prior (the best of five blind shapes in crop voxels reaches a median of 20 below). A second pilot, a fresh agent on the same 12 tasks with the fixed prompt, also passed 0 of 12, with a median of 13 of 32 within tolerance (3 to 16). Both pilots put RVOH and LVOH about 20 mm anterior of the key, at the atrium instead of the tip of the occipital horn, PMJ 7 to 8 mm anterior on the brainstem surface, and SAMTH 4 to 7 mm lateral; on renders the keys match the protocol's figures, so these read as the agents' errors, but two independent agents making them after the wording fix is worth knowing. Every other number below is the pass rate of a fixed policy or a human reference, recomputed from the built dataset by [`scripts/afids-brain-fiducials/baselines.py`](../../scripts/afids-brain-fiducials/baselines.py). All 69 tasks are in the test split, so the test split and the whole dataset coincide. Rates give passed/total, the percentage and a 95% Wilson interval. Shapes are learnt leave one subject out from the other tasks' keys; pass@1 is the mean shape, pass@5 the mean shape and 4 k-means shapes.
+No model has been run on the current test split. Two 12-task pilots ran on an earlier layout of these tasks, when all of them were in one evaluation split; 3 of those 12 subjects are in the current test split and 9 in train. On the previous prompt (before the RVOH, LVOH and PMJ wording above) an agent passed 0 of 12, with a median of 19 of 32 fiducials within tolerance (16 to 24), about the level of a blind shape prior. A fresh agent on the same 12 tasks with the current prompt also passed 0 of 12, with a median of 13 (3 to 16). Both put RVOH and LVOH about 20 mm anterior of the key, at the atrium instead of the tip of the occipital horn, PMJ 7 to 8 mm anterior on the brainstem surface, and SAMTH 4 to 7 mm lateral; on renders the keys match the protocol's figures, so these read as the agents' errors. Every other number below is the pass rate of a fixed policy or a human reference, recomputed from the built dataset by [`scripts/afids-brain-fiducials/baselines.py`](../../scripts/afids-brain-fiducials/baselines.py).
 
-| Policy (strict: all 32)                                  | pass@1              | pass@5              | Median within (pass@1) | Median within (pass@5) |
-| -------------------------------------------------------- | ------------------- | ------------------- | ---------------------- | ---------------------- |
-| Blind shape in crop voxels                               | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 11.0                   | 20.0                   |
-| Blind shape on the head-mask centroid                    | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 8.0                    | 18.0                   |
-| Blind shape on the stored volume's head-mask centroid    | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 7.0                    | 16.0                   |
-| Blind shape of the same source, crop voxels              | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 13.0                   | 18.0                   |
-| Blind shape of the same source, head-mask centroid       | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 13.0                   | 18.0                   |
-| Blind shape of the same source, stored volume's centroid | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 10.0                   | 17.0                   |
-| Oracle: shape on the true fiducial centroid              | 1/69 (1.4%, 0 to 8) | 1/69 (1.4%, 0 to 8) | 23.0                   | 27.0                   |
-| Oracle: shape on the true AC                             | 0/69 (0.0%, 0 to 5) | 0/69 (0.0%, 0 to 5) | 17.0                   | 24.0                   |
+The test split has 36 tasks and the train split 35 (71 in all). Rates give passed/total, the percentage and a 95% Wilson interval. Shapes are learnt from the train split's keys (for a train task, from the other train tasks: cross-fitted); pass@1 is the mean shape, pass@5 the mean shape and 4 k-means shapes.
 
-Before the build's guessable-case filter, its own blind shapes (mean, median and k-means shapes over several seeds, in three frames, learnt from all subjects or from the same source) passed 3 of 72 subjects at 32 of 32; those subjects were dropped.
+| Policy (strict: all 32)                                  | Test pass@1          | Test pass@5          | All pass@1          | All pass@5          | Median within (test, pass@5) |
+| -------------------------------------------------------- | -------------------- | -------------------- | ------------------- | ------------------- | ---------------------------- |
+| Blind shape in crop voxels                               | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 16.5                         |
+| Blind shape on the head-mask centroid                    | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 16.0                         |
+| Blind shape on the stored volume's head-mask centroid    | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 14.5                         |
+| Blind shape of the same source, crop voxels              | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 19.0                         |
+| Blind shape of the same source, head-mask centroid       | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 16.5                         |
+| Blind shape of the same source, stored volume's centroid | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 15.5                         |
+| Oracle: shape on the true fiducial centroid              | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 26.0                         |
+| Oracle: shape on the true AC                             | 0/36 (0.0%, 0 to 10) | 0/36 (0.0%, 0 to 10) | 0/71 (0.0%, 0 to 5) | 0/71 (0.0%, 0 to 5) | 23.0                         |
+
+Before the build's guessable-case filter, its own blind shapes (mean, median and k-means shapes over several seeds, in three frames, learnt from the train subjects or the train subjects of the same source; cross-fitted within train) passed 1 of 72 subjects at 32 of 32 (1 train, 0 test); those subjects were dropped.
 
 Human reference, strict rule (one rater against the mean of the subject's other raters; each rater against the key, which includes that rater):
 
-| Source | Rater vs other raters     | Median fiducials within | Rater vs key              |
-| ------ | ------------------------- | ----------------------- | ------------------------- |
-| LHSCPD | 79/185 (42.7%, 36 to 50)  | 31.0                    | 135/185 (73.0%, 66 to 79) |
-| SNSX   | 64/96 (66.7%, 57 to 75)   | 32.0                    | 92/96 (95.8%, 90 to 98)   |
-| all    | 143/281 (50.9%, 45 to 57) | 32.0                    | 227/281 (80.8%, 76 to 85) |
+| Split and source | Rater vs other raters     | Median fiducials within | Rater vs key              |
+| ---------------- | ------------------------- | ----------------------- | ------------------------- |
+| Test, LHSCPD     | 43/100 (43.0%, 34 to 53)  | 31.0                    | 73/100 (73.0%, 64 to 81)  |
+| Test, SNSX       | 33/48 (68.8%, 55 to 80)   | 32.0                    | 47/48 (97.9%, 89 to 100)  |
+| Test             | 76/148 (51.4%, 43 to 59)  | 32.0                    | 120/148 (81.1%, 74 to 87) |
+| All, LHSCPD      | 83/195 (42.6%, 36 to 50)  | 31.0                    | 140/195 (71.8%, 65 to 78) |
+| All, SNSX        | 64/96 (66.7%, 57 to 75)   | 32.0                    | 92/96 (95.8%, 90 to 98)   |
+| All              | 147/291 (50.5%, 45 to 56) | 32.0                    | 232/291 (79.7%, 75 to 84) |
 
-Pass@5 at lower thresholds k, for context (no config uses them):
+Pass@5 on the test split at lower thresholds k, for context (no config uses them; human over all rater-subject pairs):
 
 | k   | Blind shape in crop voxels | Blind shape on the head-mask centroid | Blind shape on the stored volume's head-mask centroid | Oracle: shape on the true fiducial centroid | Oracle: shape on the true AC | Blind, same source (best frame) | Human, rater vs others |
 | --- | -------------------------- | ------------------------------------- | ----------------------------------------------------- | ------------------------------------------- | ---------------------------- | ------------------------------- | ---------------------- |
-| 28  | 2.9%                       | 5.8%                                  | 4.3%                                                  | 44.9%                                       | 23.2%                        | 7.2%                            | 95.7%                  |
-| 29  | 2.9%                       | 2.9%                                  | 1.4%                                                  | 24.6%                                       | 11.6%                        | 4.3%                            | 92.9%                  |
-| 30  | 2.9%                       | 0.0%                                  | 0.0%                                                  | 14.5%                                       | 4.3%                         | 2.9%                            | 90.0%                  |
-| 31  | 1.4%                       | 0.0%                                  | 0.0%                                                  | 5.8%                                        | 2.9%                         | 1.4%                            | 77.9%                  |
-| 32  | 0.0%                       | 0.0%                                  | 0.0%                                                  | 1.4%                                        | 0.0%                         | 0.0%                            | 50.9%                  |
+| 28  | 2.8%                       | 5.6%                                  | 2.8%                                                  | 27.8%                                       | 19.4%                        | 2.8%                            | 95.2%                  |
+| 29  | 2.8%                       | 2.8%                                  | 2.8%                                                  | 22.2%                                       | 11.1%                        | 0.0%                            | 92.1%                  |
+| 30  | 2.8%                       | 0.0%                                  | 2.8%                                                  | 16.7%                                       | 8.3%                         | 0.0%                            | 89.3%                  |
+| 31  | 0.0%                       | 0.0%                                  | 0.0%                                                  | 5.6%                                        | 2.8%                         | 0.0%                            | 77.3%                  |
+| 32  | 0.0%                       | 0.0%                                  | 0.0%                                                  | 0.0%                                        | 0.0%                         | 0.0%                            | 50.5%                  |
 
-Per-fiducial tolerances (distance of one rater from the mean of the other raters, all rater-subject pairs, without the placements the ground truth leaves out):
+Per-fiducial tolerances (distance of one rater from the mean of the other raters, all rater-subject pairs of both splits, without the placements the ground truth leaves out):
 
 | Fiducial | Median (mm) | p95 (mm) | Tolerance (mm) |
 | -------- | ----------- | -------- | -------------- |
@@ -213,11 +220,11 @@ Per-fiducial tolerances (distance of one rater from the mean of the other raters
 
 ## Limitations
 
-- The only model results are two 12-task pilots: 0 of 12 on the previous prompt (median 19 of 32 within tolerance) and 0 of 12 on the fixed prompt (median 13). That is too few tasks to estimate a pass rate, but with a single rater passing 50% of rater-subject pairs, a model pass rate near zero is likely.
-- 69 tasks, an evaluation set only. One task is 1.4 points of pass rate, so intervals are wide.
-- The tolerances come from the same subjects the tasks use (a mild in-sample effect), and each key is the mean of only 3 or 5 raters. The human reference compares one rater with the mean of the other 2 or 4, which is noisier than the key, so it is a conservative estimate of what an expert reaches; each rater against the key (of which that rater is part) is an upper bound.
+- No model has been run on the current test split. The two earlier 12-task pilots (0 of 12 each, median 19 and 13 of 32 within tolerance) are too few to estimate a pass rate, but with a single rater passing 50% of rater-subject pairs, a model pass rate near zero is likely.
+- 36 test tasks: one task is 2.8 points of pass rate, so intervals are wide. The 35 train tasks are few for training as well.
+- The tolerances come from the rater placements of all 72 subjects, test subjects included (a mild in-sample effect), and each key is the mean of only 3 or 5 raters. The human reference compares one rater with the mean of the other 2 or 4, which is noisier than the key, so it is a conservative estimate of what an expert reaches; each rater against the key (of which that rater is part) is an upper bound.
 - The ground truth of 3 SNSX subjects leaves out one rater's ventral occipital horn placement; the tolerances and the human reference leave those 4 placements out too.
-- The guessable-case filter tries a fixed set of 252 blind shapes per case. Other priors (other k-means seeds, other image-derived anchors) were not all tried; an independent check with more seeds and frames found one subject (sub-150, now dropped) and no other at 32 of 32.
+- The guessable-case filter tries a fixed set of 252 blind shapes per case, learnt from the train split. Other priors (other k-means seeds and k, other image-derived anchors) were not all tried; the best of the filter's shapes reaches 31 of 32 on 5 kept subjects (1 in test), so a wider family may pass a few.
 - LHSCPD volumes are gadolinium-enhanced 1.5 T scans with 1.4 mm slices, often oblique, and defaced (the face region is a black irregular area in front of the frontal lobe); vessels and dura are bright and saturated, and the temporal horns and mammillary bodies are harder to see than on the 7 T SNSX volumes.
 - The volume is aligned with the scanner axes, not with the AC-PC line the raters used, and several heads are visibly pitched or rotated. The agent has to find the AC-PC frame itself for the fiducials defined on coronal or axial slices of that frame.
 - The prompt states the rater count, which tells the two sources apart.

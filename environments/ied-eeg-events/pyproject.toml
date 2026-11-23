@@ -18,5 +18,5 @@ build-backend = "hatchling.build"
 packages = ["ied_eeg_events"]
 
 [tool.verifiers.eval]
-num_examples = 39
+num_examples = 106
 rollouts_per_example = 5

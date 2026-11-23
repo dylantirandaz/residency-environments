@@ -49,7 +49,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[2]
-SPLITS = ("train", "validation", "test")
+SPLITS = ("train", "test")
 RULES = ("tasks", "strict")
 DRAWS = 2000
 BOOTSTRAP = 2000

@@ -24,8 +24,8 @@ commit. Every file is checked against the checksum its snapshot records.
     uv run generators/afids-brain-fiducials/build_dataset.py --work-dir ~/afids-build
 
 Downloads are cached in ``<work-dir>/downloads``, so an interrupted build resumes and a rebuild needs no network. The
-dataset goes to ``<work-dir>/dataset`` (or ``--out``): the task rows as parquet under ``tasks/`` (only a ``test``
-split: this is an evaluation set), the dataset card and ``build_report.json``. ``--limit N`` builds a small partial
+dataset goes to ``<work-dir>/dataset`` (or ``--out``): the task rows as parquet under ``tasks/`` (``train`` and
+``test`` splits, half of the subjects of each source in each), the dataset card and ``build_report.json``. ``--limit N`` builds a small partial
 dataset (``dataset-partial``) from N subjects of each source. ``--baselines FILE`` puts the table written by
 ``scripts/afids-brain-fiducials/baselines.py`` into the card, ``--card-only`` re-renders the card of an existing
 build, and ``--fetch-only`` stops after the downloads.
@@ -94,8 +94,9 @@ WORKERS = 2
 SPAWN = multiprocessing.get_context("spawn")
 
 SALT = "afids-brain-fiducials-v1"
-SPLIT = "test"
-"""Only 72 subjects are open, so every task is in the test split: an evaluation set."""
+SPLITS = ("train", "test")
+"""Two splits by subject, no validation split. Within each source the subjects are ordered by
+sha256(salt + ":split:" + source_id) and the first half (rounded down) goes to ``test``, the rest to ``train``."""
 TASK_FILE = "brain_t1.npy"
 SHAPE = (150, 200, 160)
 """Crop size in 1 mm voxels: left-right, posterior-anterior, inferior-superior."""
@@ -773,8 +774,8 @@ volume, which the agent can compute itself. The two oracles are not blind: they 
 fiducial centroid or its true AC."""
 BLIND_ANCHORS = ("crop", "head", "volume_head")
 POOLS = ("all", "source")
-"""Whose keys a shape is learnt from, leaving the case out: every other subject, or the other subjects of the case's
-source (the prompt's rater count tells the agent the source)."""
+"""Whose keys a shape is learnt from (``prior_pool``): the train subjects, or the train subjects of the case's source
+(the prompt's rater count tells the agent the source)."""
 PASS5 = ("mean", "km5s0_0", "km5s0_1", "km5s0_2", "km5s0_3")
 """The five shapes of the pass@5 shape policy: the mean shape and the first four of the first k = 5 k-means run."""
 
@@ -799,18 +800,43 @@ def candidate_shapes(others: np.ndarray, i: int) -> dict[str, np.ndarray]:
     return shapes
 
 
+def assign_splits(cases: list[dict]) -> None:
+    """Set ``case["split"]``: per source, the first half of the subjects in salted-hash order to test, the rest to
+    train, so both splits hold about half of each source."""
+    for ds in SOURCES:
+        ids = sorted(
+            (c for c in cases if c["subject"].dataset == ds),
+            key=lambda c: hashlib.sha256(f"{SALT}:split:{c['subject'].source_id}".encode()).hexdigest(),
+        )
+        for n, case in enumerate(ids):
+            case["split"] = "test" if n < len(ids) // 2 else "train"
+
+
+def prior_pool(cases: list[dict], i: int, pool: str) -> list[int]:
+    """The subjects whose keys a shape prior for case ``i`` is learnt from: the train subjects (before the
+    guessable-case filter) for a test case, the other train subjects for a train case (cross-fitted, leave one subject
+    out within train); with ``pool == "source"`` only those of the case's source."""
+    case = cases[i]
+    return [
+        j
+        for j, other in enumerate(cases)
+        if j != i
+        and other["split"] == "train"
+        and (pool == "all" or other["subject"].dataset == case["subject"].dataset)
+    ]
+
+
 def shape_scores(cases: list[dict], tol: np.ndarray) -> dict[str, list[dict[str, int]]]:
-    """Leave one subject out: per shape family, every candidate shape of the other subjects (relative to the anchor;
-    all subjects or the case's source only) placed on this case's anchor; fiducials within tolerance of each."""
+    """Per shape family, every candidate shape of the case's prior pool (``prior_pool``; relative to the anchor) placed
+    on this case's anchor; fiducials within tolerance of each."""
     scores: dict[str, list[dict[str, int]]] = {}
-    sources = [c["subject"].dataset for c in cases]
     for anchor, pool in families():
         place = ANCHORS[anchor]
         relative = np.array([np.array(c["key_ijk"]) - place(c) for c in cases])
         family = family_name(anchor, pool)
         scores[family] = []
         for i, case in enumerate(cases):
-            keep = [j for j in range(len(cases)) if j != i and (pool == "all" or sources[j] == sources[i])]
+            keep = prior_pool(cases, i, pool)
             key = np.array(case["key_ijk"])
             shapes = candidate_shapes(relative[keep], i)
             scores[family].append({name: n_within(s + place(case), key, tol) for name, s in shapes.items()})
@@ -819,9 +845,11 @@ def shape_scores(cases: list[dict], tol: np.ndarray) -> dict[str, list[dict[str,
 
 def k_sweep(cases: list[dict], scores: dict[str, list[dict[str, int]]]) -> dict:
     """For each k: the pass rates of every shape family (pass@1: the mean shape; pass@5: the ``PASS5`` shapes; any:
-    every candidate shape) and of single raters against the mean of the others."""
+    every candidate shape) over all cases and over the test cases, and of single raters against the mean of the
+    others. The rule must hold on both."""
     pairs = [n for c in cases for n in c["rater_loo_n_within"]]
     blind_families = [family_name(a, p) for a in BLIND_ANCHORS for p in POOLS]
+    test = [i for i, c in enumerate(cases) if c["split"] == "test"]
     sweep = {}
     for k in SWEEP_KS:
         entry = {}
@@ -830,10 +858,13 @@ def k_sweep(cases: list[dict], scores: dict[str, list[dict[str, int]]]) -> dict:
                 "pass1": statistics.fmean(s["mean"] >= k for s in per_case),
                 "pass5": statistics.fmean(max(s[n] for n in PASS5) >= k for s in per_case),
                 "any": statistics.fmean(max(s.values()) >= k for s in per_case),
+                "test_pass5": statistics.fmean(max(per_case[i][n] for n in PASS5) >= k for i in test),
             }
         entry["human_loo"] = statistics.fmean(n >= k for n in pairs)
-        entry["blind_pass5_max"] = max(entry[f]["pass5"] for f in blind_families)
-        entry["oracle_pass5_max"] = max(entry[a]["pass5"] for a in ANCHORS if a.startswith("oracle"))
+        entry["blind_pass5_max"] = max(max(entry[f]["pass5"], entry[f]["test_pass5"]) for f in blind_families)
+        entry["oracle_pass5_max"] = max(
+            max(entry[a]["pass5"], entry[a]["test_pass5"]) for a in ANCHORS if a.startswith("oracle")
+        )
         entry["meets_rule"] = (
             entry["blind_pass5_max"] <= BLIND_PASS5_MAX
             and entry["oracle_pass5_max"] <= ORACLE_PASS_MAX
@@ -975,7 +1006,7 @@ def describe(rows: list[dict]) -> dict:
 def settings() -> dict:
     return {
         "salt": SALT,
-        "split": SPLIT,
+        "splits": list(SPLITS),
         "task_file": TASK_FILE,
         "shape": list(SHAPE),
         "top_margin_mm": TOP_MARGIN_MM,
@@ -1098,6 +1129,7 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
     }
     cases = [cases[a] for a in kept]
     counts["cases_before_blind_filter"] = len(cases)
+    assign_splits(cases)
 
     scores = shape_scores(cases, tol)
     sweep = k_sweep(cases, scores)
@@ -1115,8 +1147,9 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
         best = max(blind, key=lambda name: (blind[name], name))
         case["blind_best_policy"], case["blind_best_n_within"] = best, blind[best]
         if blind[best] >= min(K_REQUIRED.values()):
-            excluded[case["subject"].source_id] = [f"blind {best} shape reaches {blind[best]} of 32"]
+            excluded[case["subject"].source_id] = [f"blind {best} shape reaches {blind[best]} of 32 ({case['split']})"]
             counts["dropped_blind_guessable"] += 1
+            counts[f"dropped_blind_guessable_{case['split']}"] += 1
         else:
             tasks.append(case)
     counts["tasks"] = len(tasks)
@@ -1124,16 +1157,27 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
     if out.exists():
         shutil.rmtree(out)
     (out / "tasks").mkdir(parents=True)
-    ordered = sorted(
-        tasks, key=lambda c: hashlib.sha256(f"{SALT}:rank:{task_id(c['subject'].source_id)}".encode()).hexdigest()
-    )
-    rows = [task_row(case, rank, tol_mm) for rank, case in enumerate(ordered)]
     schema = features()
-    table = pyarrow.Table.from_pylist([schema.encode_example(r) for r in rows], schema=schema.arrow_schema)
-    pyarrow.parquet.write_table(table, out / "tasks" / f"{SPLIT}-00000-of-00001.parquet")
-    print(f"wrote {SPLIT}: {len(rows)} tasks", flush=True)
+    by_split: dict[str, list[dict]] = {}
+    for split in SPLITS:
+        ordered = sorted(
+            (c for c in tasks if c["split"] == split),
+            key=lambda c: hashlib.sha256(f"{SALT}:rank:{task_id(c['subject'].source_id)}".encode()).hexdigest(),
+        )
+        by_split[split] = [task_row(case, rank, tol_mm) for rank, case in enumerate(ordered)]
+        table = pyarrow.Table.from_pylist(
+            [schema.encode_example(r) for r in by_split[split]], schema=schema.arrow_schema
+        )
+        pyarrow.parquet.write_table(table, out / "tasks" / f"{split}-00000-of-00001.parquet")
+        print(f"wrote {split}: {len(by_split[split])} tasks", flush=True)
+    rows = [r for split in SPLITS for r in by_split[split]]
 
-    stats = {SPLIT: describe(rows), "all": describe(rows)}
+    stats = {split: describe(by_split[split]) for split in SPLITS} | {"all": describe(rows)}
+    stats |= {
+        f"{split}_{SOURCES[ds]['name']}": describe([r for r in by_split[split] if r["source_dataset"] == ds])
+        for split in SPLITS
+        for ds in SOURCES
+    }
     stats |= {SOURCES[ds]["name"]: describe([r for r in rows if r["source_dataset"] == ds]) for ds in SOURCES}
     report = {
         "partial": bool(limit),
@@ -1159,7 +1203,11 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
         "tolerance_placements": int(np.isfinite(loo_errors).sum()),
         "k_sweep": sweep,
         "blind_best": {
-            c["subject"].source_id: {"n_within": c["blind_best_n_within"], "policy": c["blind_best_policy"]}
+            c["subject"].source_id: {
+                "n_within": c["blind_best_n_within"],
+                "policy": c["blind_best_policy"],
+                "split": c["split"],
+            }
             for c in cases
         },
         "left_out_placements": {
@@ -1167,7 +1215,10 @@ def run_build(work: Path, out: Path, limit: int | None, baselines: str | None) -
         },
         "near_duplicates": duplicates,
         "configs": {config: stats for config in CONFIGS},
-        "splits": {SPLIT: sorted(r["group_id"] for r in rows)},
+        "splits": {split: sorted(r["group_id"] for r in by_split[split]) for split in SPLITS},
+        "split_candidates": {
+            split: sorted(c["subject"].source_id for c in cases if c["split"] == split) for split in SPLITS
+        },
         "excluded": [{"source_id": c, "reasons": r} for c, r in sorted(excluded.items())],
         "source_sha256": {r["source_file"]: r["source_sha256"] for r in sorted(rows, key=lambda r: r["source_id"])},
         "versions": {
@@ -1240,8 +1291,8 @@ COLUMN_DOCS = [
     ["`min_key_margin_vox`", "smallest distance from a key to the edge of the array"],
     [
         "`blind_best_n_within`, `blind_best_policy`",
-        "best shape of the guessable-case filter (other subjects' keys, leave one subject out) and its fiducials "
-        "within tolerance; the policy name is frame, pool (`_source` for the same source) and shape",
+        "best shape of the guessable-case filter (train subjects' keys; for a train case the other train subjects') "
+        "and its fiducials within tolerance; the policy name is frame, pool (`_source` for the same source) and shape",
     ],
     ["`source_file`, `source_sha256`", "the T1w image's path in the snapshot and the SHA-256 the snapshot records"],
     ["`source_shape`, `source_zooms_mm`", "array shape and voxel size of the source image"],
@@ -1270,6 +1321,8 @@ configs:
 - config_name: strict
   default: true
   data_files:
+  - split: train
+    path: tasks/train-*.parquet
   - split: test
     path: tasks/test-*.parquet
 ---
@@ -1305,9 +1358,11 @@ def dataset_card(report: dict, baselines: str | None) -> str:
     widened = report["tolerances_with_left_out_placements"]
     widened_text = ", ".join(f"{sym} {w['tolerance_mm']:g} mm" for sym, w in widened.items()) or "no change"
     source_rows = [
-        [split, stats[split]["tasks"], stats[split]["cases"], stats[split]["groups"]]
-        for split in ("LHSCPD", "SNSX", "all")
-    ]
+        [label, stats[name]["tasks"], stats[f"{name}_LHSCPD"]["tasks"], stats[f"{name}_SNSX"]["tasks"]]
+        for name, label in (("train", "train"), ("test", "test"))
+    ] + [["all", stats["all"]["tasks"], stats["LHSCPD"]["tasks"], stats["SNSX"]["tasks"]]]
+    nt = stats["test"]["tasks"]
+    dropped = {split: c.get(f"dropped_blind_guessable_{split}", 0) for split in ("train", "test")}
     excluded = "; ".join(f"`{e['source_id']}` ({e['reasons'][0]})" for e in report["excluded"]) or "none"
     differs = c.get("key_differs_from_rater_mean_fiducials", 0)
     example = question(5, [t["tolerance_mm"] for t in tolerances]).replace(
@@ -1323,19 +1378,18 @@ Each task is one T1-weighted brain MRI volume, given to the agent as a NumPy fil
 JSON object on an `Answer:` line. Each fiducial has a tolerance of {min(tols):g} to {max(tols):g} mm; the reward is 1
 only when all 32 lie within tolerance of the key (config `strict`), else 0. One task is one subject with one answer.
 
-**This is an evaluation set.** Only {c["subjects_with_afids"]} subjects with AFIDs annotations have openly
-redistributable images (the HCP and OASIS AFIDs sets sit behind data-use agreements), far too few to train on, so all
-{n} tasks are in the `test` split and there is no train or validation split. The data is what the
-`afids-brain-fiducials` [Verifiers](https://github.com/PrimeIntellect-ai/verifiers) environment serves. Every pass
-rate below is a fixed policy or a human reference. In a 12-task pilot on the previous prompt (before the two wording
-fixes described under The prompt), an agent passed 0 of 12, with a median of 19 of 32 fiducials within tolerance,
-about the level of a blind shape prior learnt from other subjects' keys (see Baselines). A second pilot on the fixed
-prompt, with a fresh agent on the same 12 tasks, also passed 0 of 12 (median 13 of 32 within tolerance).
+The {n} tasks are split by subject into `train` ({stats["train"]["tasks"]} tasks) and `test` ({nt} tasks), with half
+of each source's subjects in each and no validation split. The data is what the `afids-brain-fiducials`
+[Verifiers](https://github.com/PrimeIntellect-ai/verifiers) environment serves; `test` is the benchmark. Every pass rate
+below is a fixed policy or a human reference. Two 12-task pilots ran on an earlier layout of the same tasks, before
+this split: 0 of 12 on the previous prompt (median 19 of 32 fiducials within tolerance, about the level of a blind shape
+prior) and 0 of 12 on the current prompt (median 13). No model has been run on the current test split.
 
 There is only one config. The threshold rule asks for the most lenient threshold k at which blind shape priors pass at
 most 1% (pass@5), a shape prior placed with the true fiducial centroid or the true AC passes at most 5%, and a single
 rater against the other raters passes most rater-subject pairs. No k below 32 meets it (see the sweep below): the
-oracle-anchored prior passes {pct(report["k_sweep"]["31"]["oracle_centroid"]["pass5"])} at k = 31, and a single rater
+oracle-anchored prior passes {pct(report["k_sweep"]["31"]["oracle_pass5_max"])} at k = 31 (the higher of all
+subjects and the test subjects), and a single rater
 passes {pct(report["k_sweep"]["32"]["human_loo"])} at k = 32. So the dataset ships `strict` (all 32) only.
 
 ## Source and licence
@@ -1418,13 +1472,18 @@ builder checks that every other note appears word for word in the pinned protoco
    shift; threshold {s["same_scan_peak"]:g}), and every pair of centred key shapes is compared (threshold
    {s["same_shape_rms_mm"]:g} mm RMS). The highest phase peak between two subjects is {dup["phase_peak_max"]} and the
    closest key shapes differ by {dup["key_shape_rms_min_mm"]} mm RMS, so nothing is removed.
-1. **Guessable-case filter.** Leave one subject out, the other subjects' keys give the mean shape, the median shape and
-   k-means shapes for k = {", ".join(map(str, s["kmeans_ks"]))} with {s["kmeans_seeds"]} seeds each. Each is learnt
-   from every other subject and again from the other subjects of the same source (the prompt's rater count tells the
+1. **Split.** By subject, before the guessable-case filter: within each source the subjects are ordered by
+   sha256(salt + ":split:" + source_id) and the first half (rounded down) goes to `test`, the rest to `train`. Every
+   subject has one task, so the split by subject is also a split by task.
+1. **Guessable-case filter.** The keys of the train subjects give the mean shape, the median shape and k-means shapes
+   for k = {", ".join(map(str, s["kmeans_ks"]))} with {s["kmeans_seeds"]} seeds each, scored on every test case; a
+   train case is scored with the shapes of the other train subjects (cross-fitted, leave one subject out within train).
+   Each is learnt from all those subjects and again from those of the case's source (the prompt's rater count tells the
    agent the source), and placed in three frames, all computed from the image alone: crop voxels, offsets from the
    head-mask centroid inside the crop, and offsets from the head-mask centroid of the top {s["head_depth_mm"]} mm of the
-   stored volume. A case is dropped when any of these shapes puts all 32 fiducials within tolerance: {excluded}.
-1. **Split.** Every task is in `test`, ordered by a salted hash.
+   stored volume. A case is dropped when any of these shapes puts all 32 fiducials within tolerance
+   ({dropped["train"]} train, {dropped["test"]} test): {excluded}.
+1. **Order.** Within each split, tasks are ordered by a salted hash (`rank`).
 
 No model took part in choosing tasks. Selection uses the annotations, the images, fixed seeds and fixed scripts only.
 
@@ -1432,9 +1491,9 @@ No model took part in choosing tasks. Selection uses the annotations, the images
 
 {table(["Step", "Removed", "Left"], steps)}
 
-{table(["Source", "Tasks", "Cases", "Subjects"], source_rows)}
+{table(["Split", "Tasks", "LHSCPD", "SNSX"], source_rows)}
 
-All tasks are in the `test` split; the subject list is in `build_report.json`.
+Tasks, cases and subjects coincide (one task per subject). The subject list of each split is in `build_report.json`.
 
 ## Tolerances
 
@@ -1444,12 +1503,13 @@ Distance between one rater and the mean of the other raters of the same subject,
 
 ## Choosing k
 
-Pass@5 of each policy at each threshold k, leave one subject out, on the {c["cases_before_blind_filter"]} subjects
-before the guessable-case filter. Blind: the mean shape and four k-means shapes of every other subject, in crop
-coordinates (`crop`), on the head-mask centroid inside the crop (`head`) or on the head-mask centroid of the stored
-volume (`volume head`); per source: the same, learnt from the subjects of the case's source (the highest of the three
-frames). Oracle: the shapes of every other subject placed on the case's true fiducial centroid or true AC. Human: one
-rater against the mean of the subject's other raters, over all rater-subject pairs.
+Pass@5 of each policy at each threshold k on the {c["cases_before_blind_filter"]} subjects before the guessable-case
+filter, with the filter's priors (train subjects' keys for a test case, the other train subjects' for a train case).
+Blind: the mean shape and four k-means shapes, in crop coordinates (`crop`), on the head-mask centroid inside the crop
+(`head`) or on the head-mask centroid of the stored volume (`volume head`); per source: the same, learnt from the
+subjects of the case's source (the highest of the three frames). Oracle: the same shapes placed on the case's true
+fiducial centroid or true AC. Human: one rater against the mean of the subject's other raters, over all rater-subject
+pairs. The rule is checked on all subjects and on the test subjects alone; the table shows all subjects.
 
 {table(["k", "Blind crop", "Blind head", "Blind volume head", "Blind per source", "Oracle centroid", "Oracle AC", "Human", "Meets rule"], sweep_rows)}
 
@@ -1465,8 +1525,9 @@ Recompute with `scripts/afids-brain-fiducials/baselines.py`.
 
 ## Limitations
 
-- {n} tasks: an evaluation set only. Intervals on any pass rate are wide (one task is {100 / n:.1f} points).
-- The tolerances come from the same subjects the tasks use (a mild in-sample effect), and the key of each subject is the
+- {nt} test tasks. Intervals on any pass rate are wide (one task is {100 / nt:.1f} points). The {stats["train"]["tasks"]}
+  train tasks are few for training as well.
+- The tolerances come from the rater placements of all subjects in both splits (a mild in-sample effect), and the key of each subject is the
   mean of only 3 or 5 raters. The human reference compares one rater with the mean of the other 2 or 4, which is
   noisier than the key, so it is a conservative estimate of what an expert reaches.
 - The ground truth of 3 SNSX subjects leaves out one rater's ventral occipital horn placement; the tolerances and the
@@ -1475,9 +1536,8 @@ Recompute with `scripts/afids-brain-fiducials/baselines.py`.
   and the mammillary bodies are harder to see there than on the 7 T SNSX volumes.
 - The volume is aligned with the scanner axes, not with the AC-PC line the raters used; the agent has to find the
   AC-PC frame itself for the fiducials defined on coronal or axial slices of that frame.
-- A 12-task pilot on the previous prompt passed 0 of 12 (median 19 of 32 fiducials within tolerance, about the level of
-  a blind shape prior). A second pilot on the fixed prompt (two definitions reworded, see The prompt) also passed 0 of
-  12 (median 13).
+- No model has been run on the current test split. Two 12-task pilots on an earlier layout of the same tasks passed 0
+  of 12 each (median 19 and 13 of 32 fiducials within tolerance).
 - Not for clinical use.
 
 Built by `generators/afids-brain-fiducials/build_dataset.py`. `build_report.json` records the settings, the pinned
@@ -1487,6 +1547,7 @@ reason, and the library versions.
 ```python
 from datasets import load_dataset
 
+train = load_dataset("__REPO_ID__", "strict", split="train")
 test = load_dataset("__REPO_ID__", "strict", split="test")
 ```
 """

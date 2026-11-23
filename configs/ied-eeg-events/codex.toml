@@ -1,5 +1,5 @@
 # OpenAI models in Codex, their own harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/ied-eeg-events/codex.toml -m openai/gpt-6-luna -n 39
+#   uv run eval @ configs/ied-eeg-events/codex.toml -m openai/gpt-6-luna -n 106
 # Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>. For the strict rule, add
 # --env.taskset.config strict.
 # Same runtime egress policy as claude_code.toml; see the environment README for the DNS caveat.

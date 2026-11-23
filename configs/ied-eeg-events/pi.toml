@@ -1,9 +1,9 @@
 # Pi, an open coding harness, runs any model, so all models get the same tools and instructions. To compare models, run
-# each here at `high` reasoning effort on the 39 test tasks, five attempts each, with model requests sent through the
+# each here at `high` reasoning effort on the 106 test tasks, five attempts each, with model requests sent through the
 # image relay, which re-encodes their images as JPEG for the provider's image cap:
 #   uv run scripts/midog-mitosis/jpeg_proxy.py &
 #   uv run eval @ configs/ied-eeg-events/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high \
-#     -n 39 -r 5 --client.base-url http://127.0.0.1:8899/api/v1
+#     -n 106 -r 5 --client.base-url http://127.0.0.1:8899/api/v1
 # Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>. For the strict rule, add
 # --env.taskset.config strict.
 # The prompt has no image, but the task ships overview.png (a 1980 x 1386 PNG of about 0.2 MB) for the agent to view,

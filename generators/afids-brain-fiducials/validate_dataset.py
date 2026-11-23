@@ -20,9 +20,10 @@ but one) are found again and left out of the tolerances and the human reference.
 order, the key and every rater in crop voxels, the left-out placements, the human-reference counts, the tolerances, the
 expected answer, the prompt (rendered from the template in ``build_report.json`` with the rebuilt tolerances, its quotes
 checked against the pinned AFIDs protocol), the task file (``.npy`` format, re-rendered from the source and compared
-voxel by voxel), the head-mask centroids and the guessable-case filter (every blind shape family recomputed with this
-script's own k-means: three frames, all subjects or the same source, mean, median and k-means shapes over several
-seeds). Every subject missing from the dataset must have a verified reason. Finally the environment's scorer must give
+voxel by voxel), the head-mask centroids, the split (train and test shards only, each subject in the split the salted-hash
+rule gives it, no subject in both) and the guessable-case filter (every blind shape family recomputed with this
+script's own k-means from the train subjects, cross-fitted within train: three frames, all train subjects or the same
+source, mean, median and k-means shapes over several seeds). Every subject missing from the dataset must have a verified reason. Finally the environment's scorer must give
 the expected answer 1, near answers the right reward and malformed answers 0.
 
     uv run generators/afids-brain-fiducials/validate_dataset.py --work-dir ~/afids-build
@@ -58,6 +59,7 @@ SALT = "afids-brain-fiducials-v1"
 RATERS = {"ds004471": 5, "ds004470": 3}
 SHAPE = np.array([150, 200, 160])
 K_STRICT = 32
+SPLITS = ("train", "test")
 KMEANS_KS = (3, 5)
 KMEANS_SEEDS = 5
 KMEANS_RESTARTS = 4
@@ -381,20 +383,28 @@ def main() -> int:
     print(f"re-rendered {len(fresh)} volumes", flush=True)
 
     files = sorted((dataset / "tasks").glob("*.parquet"))
-    if [f.name for f in files] != ["test-00000-of-00001.parquet"]:
-        problems.add(f"dataset: expected one test shard, found {[f.name for f in files]}")
-    rows = [r for f in files for r in pq.read_table(f).to_pylist()]
+    if [f.name for f in files] != [f"{split}-00000-of-00001.parquet" for split in sorted(SPLITS)]:
+        problems.add(f"dataset: expected one test and one train shard only, found {[f.name for f in files]}")
+    rows = []
+    for f in files:
+        split = f.name.split("-")[0]
+        part = [r | {"split": split} for r in pq.read_table(f).to_pylist()]
+        expected_order = sorted(part, key=lambda r: hashlib.sha256(f"{SALT}:rank:{r['task_id']}".encode()).hexdigest())
+        if [r["rank"] for r in part] != list(range(len(part))) or [r["task_id"] for r in expected_order] != [
+            r["task_id"] for r in part
+        ]:
+            problems.add(f"{split}: ranks are not 0..n-1 in order")
+        rows += part
     counts = defaultdict(int)
     for r in rows:
         counts[r["source_id"]] += 1
     for sid, n in counts.items():
         if n > 1:
             problems.add(f"{sid}: appears {n} times")
-    expected_order = sorted(rows, key=lambda r: hashlib.sha256(f"{SALT}:rank:{r['task_id']}".encode()).hexdigest())
-    if [r["rank"] for r in rows] != list(range(len(rows))) or [r["task_id"] for r in expected_order] != [
-        r["task_id"] for r in rows
-    ]:
-        problems.add("test: ranks are not 0..n-1 in order")
+    for sid in sorted({r["group_id"] for r in rows}):
+        in_splits = sorted({r["split"] for r in rows if r["group_id"] == sid})
+        if len(in_splits) > 1:
+            problems.add(f"{sid}: subject in more than one split ({', '.join(in_splits)})")
 
     template = report["settings"]["question_template"]
     definitions = report["settings"]["definitions"]
@@ -429,12 +439,28 @@ def main() -> int:
         "head": lambda sid: fresh[sid]["head_centroid"],
         "volume_head": lambda sid: volume_head[sid],
     }
+    # The split: per source, the first half of the candidates in salted-hash order is test, the rest train.
+    split_of = {}
+    for source in RATERS:
+        ordered = sorted(
+            (sid for sid in before if sid.startswith(source + "/")),
+            key=lambda sid: hashlib.sha256(f"{SALT}:split:{sid}".encode()).hexdigest(),
+        )
+        split_of |= {sid: "test" if n < len(ordered) // 2 else "train" for n, sid in enumerate(ordered)}
+    candidates = {split: sorted(s for s in before if split_of[s] == split) for split in SPLITS}
+    if report.get("split_candidates") != candidates:
+        problems.add("report: split_candidates differ from the split rule")
+    # Priors come from the train candidates only; a train case leaves itself out (cross-fitted within train).
     blind_best = {}
     for i, sid in enumerate(before):
         best = (-1, "")
         for anchor, place in anchors.items():
             for pool in ("all", "source"):
-                pool_ids = [o for o in before if o != sid and (pool == "all" or o.split("/")[0] == sid.split("/")[0])]
+                pool_ids = [
+                    o
+                    for o in before
+                    if o != sid and split_of[o] == "train" and (pool == "all" or o.split("/")[0] == sid.split("/")[0])
+                ]
                 others = np.array([keys[o] - place(o) for o in pool_ids])
                 family = anchor if pool == "all" else f"{anchor}_source"
                 for name, shape in blind_shapes(others, i).items():
@@ -486,6 +512,8 @@ def main() -> int:
             problems.add(f"{tid}: task_id is not the salted hash of source_id")
         if r["group_id"] != sid or r["case_id"] != sid:
             problems.add(f"{tid}: group_id or case_id differs from the subject")
+        if split_of.get(sid) != r["split"]:
+            problems.add(f"{tid}: in {r['split']}, but the split rule puts {sid} in {split_of.get(sid)}")
         dataset_id, subject = sid.split("/")
         if r["source_dataset"] != dataset_id or "sub-" + r["subject"] != subject:
             problems.add(f"{tid}: source_dataset or subject differs")
@@ -550,8 +578,11 @@ def main() -> int:
             problems.add(f"{tid}: a blind shape passes this task")
         check_scorer(r, problems)
 
-    if report["splits"]["test"] != sorted(kept_ids) or report["counts"]["tasks"] != len(rows):
-        problems.add("report: split membership or task count differs from the rows")
+    for split in SPLITS:
+        if report["splits"].get(split) != sorted(r["source_id"] for r in rows if r["split"] == split):
+            problems.add(f"report: {split} split membership differs from the rows")
+    if sorted(report["splits"]) != sorted(SPLITS) or report["counts"]["tasks"] != len(rows):
+        problems.add("report: split names or task count differ from the rows")
     if report["source_sha256"] != {r["source_file"]: r["source_sha256"] for r in rows}:
         problems.add("report: source checksums differ from the rows")
     for symbol, t in zip(NAMES, tol):

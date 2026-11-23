@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal
 
 import verifiers.v1 as vf
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from .scoring import Evaluation, Rule, score_events
 
@@ -180,8 +180,16 @@ class IedConfig(vf.TasksetConfig):
     config: Rule = "tasks"
     """The pass rule over the same rows: ``tasks`` (F1 >= 0.8 within 0.2 s) is the benchmark; ``strict`` asks for every
     mark with at most max(1, k // 4) unpaired times for k marks. The prompt states the chosen rule."""
-    split: Literal["train", "validation", "test"] = "test"
-    """Split by patient: no patient is in two splits. ``test`` is the benchmark."""
+    split: Literal["train", "test"] = "test"
+    """Split by patient, train and test only (about half the tasks each): no patient is in both. ``test`` is the
+    benchmark."""
+
+    @field_validator("split", mode="before")
+    @classmethod
+    def _known_split(cls, value: object) -> object:
+        if value not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test' (this dataset has no {value!r} split)")
+        return value
 
 
 class IedTaskset(vf.Taskset[IedTask, IedConfig]):

@@ -11,8 +11,9 @@
 
     uv run generators/ied-eeg-events/mutation_test.py --work-dir ~/ied-eeg-events
 
-A validator that passes everything proves nothing, so this plants nineteen faults: eighteen in ``<work-dir>/mutant``
-(a copy of the built dataset whose test split is altered) and one in a copy of the environment's scorer whose ``strict``
+A validator that passes everything proves nothing, so this plants twenty-one faults: twenty in ``<work-dir>/mutant``
+(a copy of the built dataset whose test split is altered, with one test row moved to train so that its patient is in
+both splits, and one test row copied into a ``validation`` shard, a split the dataset does not have) and one in a copy of the environment's scorer whose ``strict``
 rule is put back to an exact match (no unpaired time allowed). One dataset fault is the window that a guess filter
 without its newest policy (told the count plus the ``strict`` allowance, at the most frequent positions) would keep. It runs ``validate_dataset.py`` on the mutant dataset
 with the mutant scorer, without the spot check, and exits non-zero unless the validator reports each fault. Every
@@ -30,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -194,6 +196,37 @@ def guess_filter_without_new_policy(rows: list[dict], report: dict, work: Path) 
     )
 
 
+def rerank(rows: list[dict]) -> None:
+    """Ranks in the build's seeded order, so a moved row leaves no rank fault behind in either split."""
+    order = sorted(rows, key=lambda r: hashlib.sha256(f"ied-eeg-events-v1:rank:{r['task_id']}".encode()).hexdigest())
+    for rank, r in enumerate(order):
+        r["rank"] = rank
+    rows.sort(key=lambda r: r["rank"])
+
+
+def split_faults(rows: list[dict], used: set[str], train: list[dict]) -> tuple[list[tuple[str, str]], list[dict]]:
+    """Move one untouched test row of a patient with several test rows into ``train``, and copy another untouched
+    test row into a ``validation`` split. Returns the faults and the validation rows."""
+    spare = sorted((r for r in rows if r["task_id"] not in used), key=lambda r: r["task_id"], reverse=True)
+    per_patient = Counter(r["group_id"] for r in rows)
+    moved = next(r for r in spare if per_patient[r["group_id"]] > 1)
+    rows.remove(moved)
+    rerank(rows)
+    train.append(dict(moved))
+    rerank(train)
+    extra = dict(next(r for r in spare if r is not moved), rank=0)
+    return [
+        (
+            f"split: test row {moved['task_id']} moved to train (patient {moved['group_id']} in both splits)",
+            re.escape(moved["group_id"]) + r": patient appears in several splits: \['test', 'train'\]",
+        ),
+        (
+            f"split: test row {extra['task_id']} copied into a validation split",
+            re.escape(extra["task_id"]) + ": row in split 'validation'; the dataset has train and test only",
+        ),
+    ], [extra]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--work-dir", default="~/ied-eeg-events")
@@ -207,14 +240,22 @@ def main() -> int:
     (mutant / "tasks").mkdir(parents=True)
     for name in ("README.md", "build_report.json"):
         shutil.copy(source / name, mutant / name)
+    other = "train" if args.split == "test" else "test"
     for shard in (source / "tasks").glob("*.parquet"):
-        if not shard.name.startswith(f"{args.split}-"):
+        if not shard.name.startswith((f"{args.split}-", f"{other}-")):
             (mutant / "tasks" / shard.name).symlink_to(shard.resolve())
 
     target = Dataset.from_parquet(sorted(str(f) for f in (source / "tasks").glob(f"{args.split}-*.parquet")))
     rows = target.to_list()
     faults = plant(rows)
+    train = Dataset.from_parquet(sorted(str(f) for f in (source / "tasks").glob(f"{other}-*.parquet"))).to_list()
+    moves, validation = split_faults(rows, {pattern[:12] for _, pattern in faults}, train)
+    faults += moves
     faults.append(guess_filter_without_new_policy(rows, json.loads((source / "build_report.json").read_text()), work))
+    for name, members in ((other, train), ("validation", validation)):
+        Dataset.from_list(members, features=target.features).to_parquet(
+            mutant / "tasks" / f"{name}-00000-of-00001.parquet"
+        )
     scorer = mutant / "scoring_exact_strict.py"
     faults.append(exact_match_scorer(scorer))
     Dataset.from_list(rows, features=target.features).to_parquet(

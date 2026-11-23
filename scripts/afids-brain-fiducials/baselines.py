@@ -17,18 +17,20 @@ Every rate is a fixed policy or a human reference scored with the environment's 
 within its tolerance of the key, and a task passes when all 32 do (``strict``). Rates at lower thresholds k are shown
 for context only; no config uses them.
 
-- Blind shapes, leave one subject out over the dataset's tasks: the mean shape (pass@1) and the mean plus 4 k-means
-  shapes (pass@5) of the other subjects' keys, placed in crop voxels (``crop``: the crop is placed from the image, so
+- Blind shapes learnt from the train split's keys (for a train task, the other train tasks' keys: cross-fitted, leave
+  one subject out within train): the mean shape (pass@1) and the mean plus 4 k-means shapes (pass@5), placed in crop voxels (``crop``: the crop is placed from the image, so
   the frame itself carries information), as offsets from the head-mask centroid inside the crop (``head``) or from
-  the head-mask centroid of the stored volume (``volume_head``); each learnt from every other task and again from the
-  other tasks of the same source (``_source``; the prompt's rater count tells the agent the source). These shapes use
+  the head-mask centroid of the stored volume (``volume_head``); each learnt from all of those keys and again from
+  those of the same source (``_source``; the prompt's rater count tells the agent the source). These shapes use
   another k-means seed than the build's guessable-case filter, which dropped every case the filter's shapes passed;
   the rate before that filter comes from the build report.
-- Oracle-anchored shapes: the shapes of every other task placed on the case's true fiducial centroid or its true AC.
-  Not blind.
+- Oracle-anchored shapes: the same train shapes placed on the case's true fiducial centroid or its true AC. Not
+  blind.
 - Human reference: each rater against the mean of the subject's other raters (leave one rater out), per source and
   over all rater-subject pairs; and each rater against the key, of which that rater is a part (an upper bound). The
   placements the released ground truth leaves out (``rater_left_out``) are not scored and are not part of any mean.
+
+Every rate is given on the test split and on the whole dataset (train and test).
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ import pyarrow.parquet as pq
 K_STRICT = 32
 KS = (28, 29, 30, 31, 32)
 KMEANS_K, SEED = 4, 0
+SPLITS = ("train", "test")
 COLUMNS = [
     "source_id",
     "source_name",
@@ -59,8 +62,13 @@ COLUMNS = [
 
 
 def load(dataset: Path) -> list[dict]:
-    files = sorted((dataset / "tasks").glob("test-*.parquet"))
-    return [r for f in files for r in pq.read_table(f, columns=COLUMNS).to_pylist()]
+    """Train rows, then test rows, each with its ``split``."""
+    return [
+        r | {"split": split}
+        for split in SPLITS
+        for f in sorted((dataset / "tasks").glob(f"{split}-*.parquet"))
+        for r in pq.read_table(f, columns=COLUMNS).to_pylist()
+    ]
 
 
 def kmeans(shapes: np.ndarray, k: int, seed: int, restarts: int = 4) -> np.ndarray:
@@ -121,7 +129,7 @@ def policy_name(anchor: str, pool: str) -> str:
 
 def shape_policies(rows: list[dict]) -> dict[str, dict]:
     """Per anchor and pool: fiducials within tolerance of the mean shape (pass@1) and the best of the mean and 4
-    k-means shapes (pass@5), leave one subject out."""
+    k-means shapes (pass@5), learnt from the train tasks other than the case."""
     out = {}
     for anchor, pool in POLICIES:
         place = ANCHORS[anchor]
@@ -129,7 +137,11 @@ def shape_policies(rows: list[dict]) -> dict[str, dict]:
         one, five = [], []
         for i, r in enumerate(rows):
             keep = [
-                j for j in range(len(rows)) if j != i and (pool == "all" or rows[j]["source_name"] == r["source_name"])
+                j
+                for j in range(len(rows))
+                if j != i
+                and rows[j]["split"] == "train"
+                and (pool == "all" or rows[j]["source_name"] == r["source_name"])
             ]
             others = relative[keep]
             shapes = np.concatenate([others.mean(0)[None], kmeans(others, KMEANS_K, SEED + i)])
@@ -149,7 +161,7 @@ def human(rows: list[dict]) -> dict[str, dict[str, list[int]]]:
         skip = {
             (r["rater_ids"].index(e.split(":")[0]), r["fiducials"].index(e.split(":")[1])) for e in r["rater_left_out"]
         }
-        for name in (r["source_name"], "all"):
+        for name in (r["source_name"], "all", f"{r['split']}_{r['source_name']}", r["split"]):
             entry = out.setdefault(name, {"loo": [], "vs_key": []})
             for i in range(len(raters)):
                 within = 0
@@ -192,13 +204,23 @@ def main() -> int:
 
     shapes = shape_policies(rows)
     people = human(rows)
-    result = {"tasks": len(rows), "shapes": {}, "human": {}, "build": {}}
-    for anchor, counts in shapes.items():
-        result["shapes"][anchor] = {
-            str(k): {"pass1": rate(counts["pass1_counts"], k), "pass5": rate(counts["pass5_counts"], k)} for k in KS
-        }
-        result["shapes"][anchor]["median_n_within_pass1"] = float(np.median(counts["pass1_counts"]))
-        result["shapes"][anchor]["median_n_within_pass5"] = float(np.median(counts["pass5_counts"]))
+    test = [i for i, r in enumerate(rows) if r["split"] == "test"]
+    scopes = {"test": test, "all": list(range(len(rows)))}
+    result = {
+        "tasks": {split: sum(r["split"] == split for r in rows) for split in SPLITS} | {"all": len(rows)},
+        "shapes": {},
+        "human": {},
+        "build": {},
+    }
+    for scope, index in scopes.items():
+        result["shapes"][scope] = {}
+        for anchor, counts in shapes.items():
+            one = [counts["pass1_counts"][i] for i in index]
+            five = [counts["pass5_counts"][i] for i in index]
+            result["shapes"][scope][anchor] = {str(k): {"pass1": rate(one, k), "pass5": rate(five, k)} for k in KS} | {
+                "median_n_within_pass1": float(np.median(one)),
+                "median_n_within_pass5": float(np.median(five)),
+            }
     for name, entry in people.items():
         result["human"][name] = {
             str(k): {"loo": rate(entry["loo"], k), "vs_key": rate(entry["vs_key"], k)} for k in KS
@@ -207,6 +229,8 @@ def main() -> int:
     result["build"] = {
         "cases_before_blind_filter": counts["cases_before_blind_filter"],
         "dropped_blind_guessable": counts.get("dropped_blind_guessable", 0),
+        "dropped_blind_guessable_train": counts.get("dropped_blind_guessable_train", 0),
+        "dropped_blind_guessable_test": counts.get("dropped_blind_guessable_test", 0),
         "k_sweep_before_filter": {
             k: {a: v["pass5"] for a, v in e.items() if isinstance(v, dict)} | {"human": e["human_loo"]}
             for k, e in report["k_sweep"].items()
@@ -229,14 +253,16 @@ def main() -> int:
         "oracle_centroid": "Oracle: shape on the true fiducial centroid",
         "oracle_ac": "Oracle: shape on the true AC",
     }
-    s = result["shapes"]
+    st, sa = result["shapes"]["test"], result["shapes"]["all"]
+    strict = str(K_STRICT)
     main_rows = [
         [
             labels[a],
-            cell(s[a][str(K_STRICT)]["pass1"]),
-            cell(s[a][str(K_STRICT)]["pass5"]),
-            s[a]["median_n_within_pass1"],
-            s[a]["median_n_within_pass5"],
+            cell(st[a][strict]["pass1"]),
+            cell(st[a][strict]["pass5"]),
+            cell(sa[a][strict]["pass1"]),
+            cell(sa[a][strict]["pass5"]),
+            st[a]["median_n_within_pass5"],
         ]
         for a in labels
     ]
@@ -244,47 +270,50 @@ def main() -> int:
         a: labels[a] for a in ("blind_crop", "blind_head", "blind_volume_head", "oracle_centroid", "oracle_ac")
     }
     h = result["human"]
+    human_names = {
+        "test_LHSCPD": "Test, LHSCPD",
+        "test_SNSX": "Test, SNSX",
+        "test": "Test",
+        "LHSCPD": "All, LHSCPD",
+        "SNSX": "All, SNSX",
+        "all": "All",
+    }
     human_rows = [
-        [
-            name,
-            cell(h[name][str(K_STRICT)]["loo"]),
-            h[name]["median_loo_n_within"],
-            cell(h[name][str(K_STRICT)]["vs_key"]),
-        ]
-        for name in ("LHSCPD", "SNSX", "all")
+        [label, cell(h[name][strict]["loo"]), h[name]["median_loo_n_within"], cell(h[name][strict]["vs_key"])]
+        for name, label in human_names.items()
         if name in h
     ]
+    blind = ("blind_crop", "blind_head", "blind_volume_head")
     sweep_rows = [
         [k]
-        + [f"{100 * s[a][str(k)]['pass5']['rate']:.1f}%" for a in sweep_labels]
-        + [
-            f"{100 * max(s[a + '_source'][str(k)]['pass5']['rate'] for a in ('blind_crop', 'blind_head', 'blind_volume_head')):.1f}%"
-        ]
+        + [f"{100 * st[a][str(k)]['pass5']['rate']:.1f}%" for a in sweep_labels]
+        + [f"{100 * max(st[a + '_source'][str(k)]['pass5']['rate'] for a in blind):.1f}%"]
         + [f"{100 * h['all'][str(k)]['loo']['rate']:.1f}%"]
         for k in KS
     ]
-    b = result["build"]
-    markdown = f"""All {len(rows)} tasks are in the test split, so the test split and the whole dataset coincide. Rates give
-passed/total, the percentage and a 95% Wilson interval. Shapes are learnt leave one subject out from the other tasks'
-keys; pass@1 is the mean shape, pass@5 the mean shape and 4 k-means shapes.
+    b, n = result["build"], result["tasks"]
+    markdown = f"""The test split has {n["test"]} tasks and the train split {n["train"]} ({n["all"]} in all). Rates give
+passed/total, the percentage and a 95% Wilson interval. Shapes are learnt from the train split's keys (for a train
+task, from the other train tasks: cross-fitted); pass@1 is the mean shape, pass@5 the mean shape and 4 k-means shapes.
 
-{table(["Policy (strict: all 32)", "pass@1", "pass@5", "Median within (pass@1)", "Median within (pass@5)"], main_rows)}
+{table(["Policy (strict: all 32)", "Test pass@1", "Test pass@5", "All pass@1", "All pass@5", "Median within (test, pass@5)"], main_rows)}
 
 Before the build's guessable-case filter, its own blind shapes (mean, median and k-means shapes over several seeds, in
-three frames, learnt from all subjects or from the same source) passed {b["dropped_blind_guessable"]} of
-{b["cases_before_blind_filter"]} subjects at 32 of 32; those subjects were dropped.
+three frames, learnt from the train subjects or the train subjects of the same source; cross-fitted within train)
+passed {b["dropped_blind_guessable"]} of {b["cases_before_blind_filter"]} subjects at 32 of 32
+({b["dropped_blind_guessable_train"]} train, {b["dropped_blind_guessable_test"]} test); those subjects were dropped.
 
 Human reference, strict rule (one rater against the mean of the subject's other raters; each rater against the key,
 which includes that rater):
 
-{table(["Source", "Rater vs other raters", "Median fiducials within", "Rater vs key"], human_rows)}
+{table(["Split and source", "Rater vs other raters", "Median fiducials within", "Rater vs key"], human_rows)}
 
-Pass@5 at lower thresholds k, for context (no config uses them):
+Pass@5 on the test split at lower thresholds k, for context (no config uses them; human over all rater-subject pairs):
 
 {table(["k"] + list(sweep_labels.values()) + ["Blind, same source (best frame)", "Human, rater vs others"], sweep_rows)}
 
-Per-fiducial tolerances (distance of one rater from the mean of the other raters, all rater-subject pairs, without
-the placements the ground truth leaves out):
+Per-fiducial tolerances (distance of one rater from the mean of the other raters, all rater-subject pairs of both
+splits, without the placements the ground truth leaves out):
 
 {table(["Fiducial", "Median (mm)", "p95 (mm)", "Tolerance (mm)"], tolerance)}
 """

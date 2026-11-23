@@ -22,7 +22,7 @@ the chance that at least one of k rollouts of a task passes, estimated without b
 
 The 95% intervals treat the subjects (``case_id``) as the sampled units: a normal interval from the cluster-robust
 variance of a mean over subjects. Every subject has one task, so it is the ordinary interval over tasks; it covers the
-spread between tasks as well as between attempts, and it also works with one rollout per task. With 69 tasks and pass
+spread between tasks as well as between attempts, and it also works with one rollout per task. With 36 tasks and pass
 rates near 0, a normal interval is crude; read the counts as well. A rollout that hit an infrastructure error (sandbox,
 network, transient provider fault) and then succeeded on retry counts as a normal rollout. A rollout in which any try
 hit the model provider's image cap ("Downloaded image content cannot exceed 30MB") is a failed rollout with no answer:

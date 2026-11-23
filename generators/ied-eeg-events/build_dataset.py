@@ -27,12 +27,12 @@ window. No step uses a model.
    stage the events and the samples as int16 microvolts under ``<work-dir>/stage``. The 16.9 GB zip is never
    downloaded whole; an interrupted stage resumes.
 3. Place 60 s windows under the source rules and the key-consistency filter, cap each patient, drop guessable
-   windows, split the patients into train, validation and test, flag the windows three cheap detectors solve and
+   windows, split the patients into train and test, flag the windows three cheap detectors solve and
    write the dataset.
 
     uv run generators/ied-eeg-events/build_dataset.py --work-dir ~/ied-eeg-events
 
-Output (``<work-dir>/dataset``): ``tasks/{train,validation,test}-*.parquet``, a dataset card and ``build_report.json``.
+Output (``<work-dir>/dataset``): ``tasks/{train,test}-*.parquet``, a dataset card and ``build_report.json``.
 ``--assemble-only`` rebuilds from the stage without network access, ``--out DIR`` writes elsewhere, and
 ``--card-only --baselines baselines.json`` rewrites the card from ``build_report.json``.
 """
@@ -146,8 +146,7 @@ DETECTOR_GAP_S = 0.5
 THRESHOLDS = tuple(round(float(x), 3) for x in np.geomspace(1.5, 400.0, 160))
 
 SEED = "ied-eeg-events-v1"
-SPLITS = ("train", "validation", "test")
-SPLIT_SHARES = {"test": 0.2, "validation": 0.1}
+SPLITS = ("train", "test")
 SPLIT_BLOCK = 10
 CONFIG = "tasks"
 SHARD_BYTES = 450_000_000
@@ -780,30 +779,36 @@ def cap(windows: list[dict], patient: str) -> list[dict]:
 
 def assign_splits(windows_per_patient: dict[str, int]) -> dict[str, str]:
     """Patients ordered by window count (most first; ties in seeded order) and cut into blocks of ten; each block,
-    shuffled with the seed, gives its first two patients to test and its third to validation until the 20% and 10%
-    quotas are filled. Every split then gets patients with many and with few windows."""
+    shuffled with the seed, gives its first half to test and the rest to train, so both splits get patients with many
+    and with few windows. While swapping one test and one train patient of the same block brings the test split closer
+    to half the tasks (rounded down), the best such swap is made: the one that comes closest, then the one whose test
+    patient sits latest in its shuffled block, then the one whose train patient sits earliest, then the earliest block."""
 
     def tie(p: str) -> str:
         return hashlib.sha256(f"{SEED}:split:{p}".encode()).hexdigest()
 
     order = sorted(windows_per_patient, key=lambda p: (-windows_per_patient[p], tie(p)))
-    quota = {s: round(share * len(order)) for s, share in SPLIT_SHARES.items()}
     rng = random.Random(f"{SEED}:split")
-    split_of = {}
+    blocks = []
     for b in range(0, len(order), SPLIT_BLOCK):
         block = order[b : b + SPLIT_BLOCK]
         rng.shuffle(block)
-        for k, p in enumerate(block):
-            wanted = "test" if k < 2 else "validation" if k == 2 else "train"
-            if wanted != "train" and quota[wanted] > 0:
-                quota[wanted] -= 1
-                split_of[p] = wanted
-            else:
-                split_of[p] = "train"
-    for split, left in quota.items():
-        for p in [p for p in reversed(order) if split_of[p] == "train"][:left]:
-            split_of[p] = split
-    return split_of
+        blocks.append(block)
+    split_of = {p: "test" if k < len(block) // 2 else "train" for block in blocks for k, p in enumerate(block)}
+    half = sum(windows_per_patient.values()) // 2
+    while True:
+        test = sum(n for p, n in windows_per_patient.items() if split_of[p] == "test")
+        swaps = [
+            (abs(test - windows_per_patient[p] + windows_per_patient[q] - half), -i, j, b, p, q)
+            for b, block in enumerate(blocks)
+            for i, p in enumerate(block)
+            for j, q in enumerate(block)
+            if split_of[p] == "test" and split_of[q] == "train"
+        ]
+        best = min(swaps, default=None)
+        if best is None or best[0] >= abs(test - half):
+            return split_of
+        split_of[best[4]], split_of[best[5]] = "train", "test"
 
 
 def task_id(source_id: str) -> str:
@@ -1058,7 +1063,6 @@ def settings() -> dict:
             "prior_shifts_s": list(SHIFTS),
         },
         "detectors": {"band_hz": list(DETECTOR_BAND_HZ), "gap_s": DETECTOR_GAP_S, "thresholds": list(THRESHOLDS)},
-        "split_shares": SPLIT_SHARES,
         "split_block": SPLIT_BLOCK,
         "stage": stage_settings(),
     }
@@ -1143,8 +1147,6 @@ configs:
   data_files:
   - split: train
     path: tasks/train-*.parquet
-  - split: validation
-    path: tasks/validation-*.parquet
   - split: test
     path: tasks/test-*.parquet
 ---
@@ -1266,10 +1268,12 @@ $size_line
 
 ## Splits
 
-Split by patient, seeded, about 70/10/20: the patients are ordered by window count and cut into blocks of ten, and
-each shuffled block gives two patients to test and one to validation until the quotas are met.
-`build_report.json` lists the patients of each split. Several windows come from one patient, so `case_id` is the
-patient.
+Split by patient, seeded, train and test only, with half the tasks (rounded down) in test as near as whole patients
+allow: the patients are ordered by window count and cut into blocks of ten, each shuffled block gives its first half to
+test and the rest to train, and then single swaps of a test and a train patient within a block are made while one
+brings the test split closer to half. Both splits hold patients with many and with few windows. There is no
+validation split. `build_report.json` lists the patients of each split. Several windows come from one patient, so
+`case_id` is the patient.
 
 $split_table
 
@@ -1422,7 +1426,7 @@ def dataset_card(report: dict, baselines: dict | None, out: Path) -> str:
         ]
     )
     detector_table = markdown_table(
-        ["detector", "threshold", "train", "validation", "test", "strict threshold", "train", "validation", "test"],
+        ["detector", "threshold", "train", "test", "strict threshold", "train", "test"],
         detector_rows,
     )
     split_table = markdown_table(

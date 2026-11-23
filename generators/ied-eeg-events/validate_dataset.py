@@ -58,8 +58,7 @@ ENTRY_LIST_SHA256 = "0d88ee168d8c0cc28919af8b699096aae676ff5607a9db7d268c69f8407
 DOWNLOAD_URL = "https://ndownloader.figshare.com/files/53623010"
 USER_AGENT = "ied-eeg-events-validate/1.0 (open-source dataset validation)"
 INFO_NAME = "opensource-dataset/MAT_Files/base_info.csv"
-SPLITS = ("train", "validation", "test")
-SHARES = {"test": 0.2, "validation": 0.1}
+SPLITS = ("train", "test")
 FS, WIN_S = 500, 60
 WIN = FS * WIN_S
 COUNT = (2, 15)
@@ -357,25 +356,31 @@ def peaks_at(score: np.ndarray, threshold: float) -> list[float]:
 
 
 def split_patients(counts: dict[str, int]) -> dict[str, str]:
+    """Blocks of ten patients by window count, each shuffled and halved (first half to test), then greedy swaps of a
+    test and a train patient inside one block toward half the tasks in test."""
     order = sorted(counts, key=lambda p: (-counts[p], hashlib.sha256(f"{SEED}:split:{p}".encode()).hexdigest()))
-    left = {s: round(v * len(order)) for s, v in SHARES.items()}
     rng = random.Random(f"{SEED}:split")
+    blocks = [order[k : k + 10] for k in range(0, len(order), 10)]
     out = {}
-    for k in range(0, len(order), 10):
-        block = order[k : k + 10]
+    for block in blocks:
         rng.shuffle(block)
-        for slot, p in enumerate(block):
-            want = {0: "test", 1: "test", 2: "validation"}.get(slot, "train")
-            if want != "train" and left[want] > 0:
-                left[want] -= 1
-                out[p] = want
-            else:
-                out[p] = "train"
-    for s, n in left.items():
-        spare = [p for p in reversed(order) if out[p] == "train"][:n]
-        for p in spare:
-            out[p] = s
-    return out
+        out.update({p: ("test" if slot < len(block) // 2 else "train") for slot, p in enumerate(block)})
+    target = sum(counts.values()) // 2
+    while True:
+        gap = abs(sum(counts[p] for p in out if out[p] == "test") - target)
+        best = None
+        for b, block in enumerate(blocks):
+            for i, p in enumerate(block):
+                for j, q in enumerate(block):
+                    if out[p] != "test" or out[q] != "train":
+                        continue
+                    new_gap = abs(sum(counts[x] for x in out if out[x] == "test") - counts[p] + counts[q] - target)
+                    rank = (new_gap, -i, j, b)
+                    if new_gap < gap and (best is None or rank < best[0]):
+                        best = (rank, p, q)
+        if best is None:
+            return out
+        out[best[1]], out[best[2]] = "train", "test"
 
 
 # --------------------------------------------------------------------------------------
@@ -645,6 +650,13 @@ def main() -> int:
     for split in SPLITS:
         problems.check(any((root / "tasks").glob(f"{split}-*.parquet")), "dataset", f"no {split} shard")
     problems.check(not (root / "hard").exists(), "dataset", "unexpected hard config")
+    for shard in sorted((root / "tasks").glob("*.parquet")):
+        split = shard.name.split("-", 1)[0]
+        if split not in SPLITS:
+            problems.check(False, "dataset", f"{shard.name}: split {split!r} is not train or test")
+            for r in pq.read_table(shard, columns=["task_id"]).to_pylist():
+                problems.check(False, r["task_id"], f"row in split {split!r}; the dataset has train and test only")
+    problems.check(sorted(report.get("splits", {})) == sorted(SPLITS), "report", "splits are not train and test")
     if args.spot_check:
         spot_check(work, entries, metas, args.spot_check, problems)
 

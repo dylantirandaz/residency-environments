@@ -1,9 +1,9 @@
 # Pi, an open coding harness, runs any model, so all models get the same tools and instructions. To compare models, run
-# each here at `high` reasoning effort on the 69 test tasks (the whole evaluation set), five attempts each, with model
+# each here at `high` reasoning effort on the 36 test tasks (the benchmark split), five attempts each, with model
 # requests sent through the image relay of midog-mitosis:
 #   uv run scripts/midog-mitosis/jpeg_proxy.py &
 #   uv run eval @ configs/afids-brain-fiducials/pi.toml -m anthropic/claude-opus-5.5 --sampling.reasoning-effort high \
-#     -n 69 -r 5 --client.base-url http://127.0.0.1:8899/api/v1
+#     -n 36 -r 5 --client.base-url http://127.0.0.1:8899/api/v1
 # Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>.
 # The prompt has no image: the task is a 4.8 MB NumPy volume in the sandbox. But an agent that places 32 points in a 3D
 # volume by eye renders and opens many slices of it, often as PNG. Pi resends every image the agent has opened on every

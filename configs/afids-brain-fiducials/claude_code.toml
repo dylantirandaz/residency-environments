@@ -1,6 +1,6 @@
 # Claude models in Claude Code, their own harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/afids-brain-fiducials/claude_code.toml -m anthropic/claude-opus-5.5 -n 69
-# The 69 tasks are the whole evaluation set (split `test`, config `strict`). Until the dataset is on the Hub, add
+#   uv run eval @ configs/afids-brain-fiducials/claude_code.toml -m anthropic/claude-opus-5.5 -n 36
+# The 36 tasks are the whole test split (config `strict`). Until the dataset is on the Hub, add
 # --env.taskset.dataset <local build directory>.
 # The agent runs in a Prime sandbox built from scripts/midog-mitosis/sandbox/Dockerfile (Pillow and NumPy preinstalled),
 # with no route out but the model's. The expected answers stay in the scoring process on the host, which reads only the

@@ -5,8 +5,8 @@ brain MRI volume, given as the data file ``brain_t1.npy`` (uint8, 150 x 200 x 16
 the voxel position of all 32 AFIDs anatomical fiducials as one JSON object. A row holds the file, the exact question,
 the key and the tolerances, so this module plans nothing.
 
-This is an evaluation set: only 72 subjects with AFIDs annotations have openly redistributable images, so every task is
-in the ``test`` split and there is no train or validation split. There is one config, ``strict``: the reward is 1 only
+The tasks are split by subject into ``train`` and ``test``, half of each source in each, with no validation split.
+There is one config, ``strict``: the reward is 1 only
 when all 32 fiducials lie within their tolerance (3 to 7.5 mm) of the key, the mean of 3 or 5 trained raters'
 placements, else 0 (see ``scoring.py``).
 """
@@ -48,11 +48,7 @@ TIMEOUT = vf.TaskTimeout(setup=15 * 60, agent=2 * 60 * 60)
 agent then ends as an errored rollout instead of stalling the run."""
 DATA_DIR = "tasks"
 """The dataset directory that holds the parquet files; the dataset card maps the config name ``strict`` to it."""
-SPLIT = "test"
-EVAL_ONLY = (
-    "afids-brain-fiducials is an evaluation set: all of its tasks are in the 'test' split, and there is no train or "
-    "validation split (only 72 subjects with AFIDs annotations have openly redistributable images)."
-)
+SPLITS = ("train", "test")
 
 
 class AfidsData(vf.TaskData):
@@ -170,15 +166,16 @@ class AfidsConfig(vf.TasksetConfig):
     """Dataset git revision (branch, tag, or commit); defaults to the pinned release."""
     config: Literal["strict"] = "strict"
     """The pass rule: ``strict`` needs all 32 fiducials within tolerance. No lower threshold is offered: at every k
-    below 32 a shape prior placed on the case's true fiducial centroid passes more than 5% of cases."""
-    split: Literal["test"] = SPLIT
-    """The only split: this is an evaluation set (all tasks are in ``test``)."""
+    below 32 a shape prior placed on one true point (the AC or the fiducial centroid) passes more than 5% of cases."""
+    split: Literal["train", "test"] = "test"
+    """Split by subject, train and test only (about half the tasks each, both sources in both): no subject is in both.
+    ``test`` is the benchmark."""
 
     @field_validator("split", mode="before")
     @classmethod
-    def _eval_only(cls, value: object) -> object:
-        if value != SPLIT:
-            raise ValueError(f"split {value!r} does not exist. {EVAL_ONLY}")
+    def _known_split(cls, value: object) -> object:
+        if value not in SPLITS:
+            raise ValueError(f"split must be 'train' or 'test' (this dataset has no {value!r} split)")
         return value
 
 
@@ -193,7 +190,7 @@ class AfidsTaskset(vf.Taskset[AfidsTask, AfidsConfig]):
             # Card-based local loads can share a cache key with another directory of the same name.
             files = sorted(str(path) for path in (root.resolve() / DATA_DIR).glob(f"{config.split}-*.parquet"))
             if not files:
-                raise FileNotFoundError(f"no {config.split}-*.parquet under {root / DATA_DIR}. {EVAL_ONLY}")
+                raise FileNotFoundError(f"no {config.split}-*.parquet under {root / DATA_DIR}")
             dataset = Dataset.from_parquet(files)
         else:
             dataset = load_dataset(config.dataset, config.config, split=config.split, revision=config.revision)

@@ -1,5 +1,5 @@
 # Claude models in Claude Code, their own harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/ied-eeg-events/claude_code.toml -m anthropic/claude-opus-5.5 -n 39
+#   uv run eval @ configs/ied-eeg-events/claude_code.toml -m anthropic/claude-opus-5.5 -n 106
 # Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>. For the strict rule, add
 # --env.taskset.config strict.
 # The agent runs in a Prime sandbox built from scripts/midog-mitosis/sandbox/Dockerfile (Pillow and NumPy preinstalled),

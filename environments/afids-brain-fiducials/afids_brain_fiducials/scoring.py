@@ -36,8 +36,8 @@ MIDLINE = frozenset({"AC", "PC", "ICS", "PMJ", "SIPF", "CUL", "IMS", "PG", "GENU
 
 K_REQUIRED = {"strict": 32}
 """Fiducials that must be within tolerance for reward 1. Only ``strict`` exists: at every k below 32, a mean or
-k-means shape placed on the case's true fiducial centroid passes more than 5% of cases (9.7% at k = 31), so a lower
-threshold would reward a shape prior anchored on one point."""
+k-means shape placed on one true point (the AC or the fiducial centroid) passes more than 5% of cases (the AC 5.6% at
+k = 31), so a lower threshold would reward a shape prior anchored on one point."""
 
 MISSING_ERROR_MM = 300.0
 """The ``mean_error_mm`` metric of a reply with no usable fiducial: farther than any two points of the volume."""
