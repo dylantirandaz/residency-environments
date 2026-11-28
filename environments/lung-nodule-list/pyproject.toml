@@ -1,0 +1,24 @@
+[project]
+name = "lung-nodule-list"
+version = "0.1.0"
+description = "lung-nodule-list: list every nodule four radiologists marked on a low-dose chest CT volume (Verifiers v1 taskset on NLST with NLST501 reads, CC BY 4.0, and LIDC-IDRI, CC BY 3.0)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "datasets>=4.0",
+    "huggingface_hub>=0.30",
+    "numpy>=1.26",
+    "verifiers>=0.3.1,<0.4",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lung_nodule_list"]
+
+[tool.verifiers.eval]
+num_examples = 24
+rollouts_per_example = 5
