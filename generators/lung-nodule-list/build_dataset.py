@@ -898,7 +898,9 @@ def build_scan(work: Path, plan: Plan, pool: ThreadPoolExecutor) -> dict:
         "n_foci": len(foci),
         "lung_hu_p999": round(float(np.percentile(hu[lung], 99.9)), 1) if lung.any() else None,
     }
-    if not targets:
+    if any(not 0 <= c <= n - 1 for t in targets for c, n in zip(t["centre"], hu.shape)):
+        record["excluded"] = "target_outside_crop"  # the lung mask missed the part of the lung that holds a target
+    elif not targets:
         record["excluded"] = "no_target_after_density_rule"
     elif len(targets) > MAX_POINTS:
         record["excluded"] = "more_than_30_targets"

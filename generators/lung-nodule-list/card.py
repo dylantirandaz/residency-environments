@@ -66,6 +66,7 @@ REASONS = {
     "guessable": "the volume centre or the lung centroid alone passes",
     "more_than_30_targets": "more than 30 targets",
     "no_lung_mask": "the lung mask is empty",
+    "target_outside_crop": "a target outside the lung crop (the lung mask missed part of the lung)",
 }
 
 

@@ -546,7 +546,8 @@ def main() -> int:
                 keep.append(task)
                 kept += task not in report["built_excluded"]
         chosen = [s for s in chosen if task_of[s] in keep]
-    allowed = {"no_target_after_density_rule", "guessable", "more_than_30_targets", "no_lung_mask"}
+    allowed = {"no_target_after_density_rule", "guessable", "more_than_30_targets", "no_lung_mask",
+               "target_outside_crop"}  # fmt: skip
     check(set(report["built_excluded"].values()) <= allowed, "build_report: an unknown exclusion reason")
     check(
         sorted(task_of[s] for s in chosen) == report["built"], "build_report: the built scans differ from the rebuild"
@@ -680,6 +681,8 @@ def validate_row(row, split, root, eligible, splits, task_of, template, detector
     mine_t = [("t", c, r) for c, r, _ in built["targets"]]
     theirs_t = [("t", tuple(t["centre_zyx"]), t["radius_mm"]) for t in row["targets"]]
     check(same_points(mine_t, theirs_t), f"{task}: targets differ from the rebuild")
+    check(all(0 <= c <= n - 1 for t in row["targets"] for c, n in zip(t["centre_zyx"], hu.shape)),
+          f"{task}: a target lies outside the volume")  # fmt: skip
     dense = [core_mean(hu, c, d, geo["spacing"]) > TISSUE_HU for c, _, d in built["targets"]]
     check(not dense or sum(dense) >= TISSUE_SHARE * len(dense),
           f"{task}: targets do not sit on dense tissue ({sum(dense)} of {len(dense)})")  # fmt: skip

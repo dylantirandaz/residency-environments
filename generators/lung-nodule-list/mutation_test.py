@@ -113,6 +113,10 @@ def plant(rows: list[dict], mutant: Path, report: dict) -> list[tuple[str, str]]
         fault("don't care: a calcified focus removed", row, "don't-care zones differ")
 
     row = pick()
+    row["targets"][0]["centre_zyx"] = [row["shape"][0] + 5.0] + list(row["targets"][0]["centre_zyx"][1:])
+    fault("target: centre outside the volume", row, "a target lies outside the volume")
+
+    row = pick()
     nodules = json.loads(row["answer"])["nodules"]
     nodules[0][1] += 6.0
     row["answer"] = json.dumps({"nodules": nodules})
