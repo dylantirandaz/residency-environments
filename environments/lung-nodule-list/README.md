@@ -14,7 +14,7 @@ Why calcified nodules are optional: an earlier 8-case pilot of this task shape o
 
 ## Data
 
-The dataset is [`tirandazdylan/lung-nodule-list`](https://huggingface.co/datasets/tirandazdylan/lung-nodule-list) on the Hugging Face Hub (public), pinned in [`taskset.py`](lung_nodule_list/taskset.py) by `DATASET_REVISION = "__REVISION__"`. [`generators/lung-nodule-list`](../../generators/lung-nodule-list) builds it from the sources; pass a local build with `--env.taskset.dataset <work-dir>/dataset`. The volumes are stored as `volumes/<task_id>.npz` beside the parquet tables, and the taskset fetches the one a task needs at setup (from the local build or with `hf_hub_download`), checking its SHA-256. They are 12 to 177 MB each (45 MB on average, 25 GB in all), too big to copy into every trace record.
+The dataset is [`tirandazdylan/lung-nodule-list`](https://huggingface.co/datasets/tirandazdylan/lung-nodule-list) on the Hugging Face Hub (public), pinned in [`taskset.py`](lung_nodule_list/taskset.py) by `DATASET_REVISION = "b1fc3de8a4fe7a385cbc53c90feebc40ca316200"`. [`generators/lung-nodule-list`](../../generators/lung-nodule-list) builds it from the sources; pass a local build with `--env.taskset.dataset <work-dir>/dataset`. The volumes are stored as `volumes/<task_id>.npz` beside the parquet tables, and the taskset fetches the one a task needs at setup (from the local build or with `hf_hub_download`), checking its SHA-256. They are 12 to 177 MB each (45 MB on average, 25 GB in all), too big to copy into every trace record.
 
 Two sources, one task shape:
 

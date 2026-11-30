@@ -26,7 +26,7 @@ from .scoring import MAX_POINTS, Evaluation, score_reply
 __all__ = ["NoduleConfig", "NoduleData", "NoduleTask", "NoduleTaskset", "Zone", "final_reply"]
 
 DEFAULT_DATASET = "tirandazdylan/lung-nodule-list"
-DATASET_REVISION: str | None = None
+DATASET_REVISION: str | None = "b1fc3de8a4fe7a385cbc53c90feebc40ca316200"
 """Immutable dataset input; set to the commit of the uploaded release so every evaluation identifies its revision."""
 SANDBOX_IMAGE = "prime/dtirandaz/midog-mitosis-sandbox:0.8.0"
 """Python 3.11 with Pillow 12.3.0 and NumPy 2.4.6 preinstalled (``scripts/midog-mitosis/sandbox/Dockerfile``), so a
