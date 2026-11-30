@@ -79,7 +79,7 @@ Pass rates of fixed policies on all 557 tasks, scored with the environment's sco
 | Hessian dot filter, some k in 1, 2, 3, 5, 8                    | 24.2% |   19.3% |     29.8% |
 | Either detector, some k (the tasks `hard` leaves out)          | 25.3% |   19.3% |     32.1% |
 
-Every policy scores 0% on `hard` by construction. The "some k" rows let the policy pick k per task after seeing the key, so they bound what a cheap detector can do. The full build passes `validate_dataset.py` (with 3 series refetched and compared voxel for voxel) and the mutation test catches __MUTATIONS__ planted faults.
+Every policy scores 0% on `hard` by construction. The "some k" rows let the policy pick k per task after seeing the key, so they bound what a cheap detector can do. The full build passes `validate_dataset.py` (with 3 series refetched and compared voxel for voxel) and the mutation test catches all 22 planted faults.
 
 ## Gold defensibility
 

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["huggingface_hub>=1.0"]
+# dependencies = ["huggingface_hub>=2.4", "hf_xet>=1.0"]
 #
 # [tool.uv]
 # exclude-newer = "2026-11-01T00:00:00Z"
@@ -8,8 +8,8 @@
 """Upload a built ``lung-nodule-list`` dataset directory to the Hugging Face Hub.
 
 The repository is created private unless ``--public`` is given. Authenticate first with ``hf auth login`` or
-``HF_TOKEN``. The data files go up with ``upload_large_folder`` (resumable: rerun after an interruption), then
-the card as the last commit. A partial (``--split`` or ``--limit``) build is refused: run ``validate_dataset.py`` and
+``HF_TOKEN``. The data files go up with ``upload_folder`` (resumable: rerun after an interruption), then the
+card as the last commit. A partial (``--split`` or ``--limit``) build is refused: run ``validate_dataset.py`` and
 ``mutation_test.py`` on the full build first. Remote files that the local build no longer has are deleted, and the
 dataset card's usage snippet is filled in with the target repository id. The script prints the commit it created; set ``DATASET_REVISION`` in the
 environment's ``taskset.py`` to that commit.
@@ -48,19 +48,16 @@ def main() -> int:
     card = (root / "README.md").read_text().replace(REPO_ID_TOKEN, args.repo_id)
     api = HfApi()
     api.create_repo(args.repo_id, repo_type="dataset", private=not args.public, exist_ok=True)
-    patterns = ["build_report.json", "tasks/*.parquet", "hard/*.parquet", "volumes/*.npz"]
-    local = {str(path.relative_to(root)) for pattern in patterns for path in root.glob(pattern)}
-    stale = [
-        name
-        for name in api.list_repo_files(args.repo_id, repo_type="dataset")
-        if name.split("/")[0] in ("tasks", "hard", "volumes") and name not in local
-    ]
-    if stale:  # a stale file must not stay behind
-        api.delete_files(
-            args.repo_id, stale, repo_type="dataset", commit_message="Remove files the build no longer has"
-        )
-    # Resumable and split over several commits: the volumes come to tens of GB.
-    api.upload_large_folder(repo_id=args.repo_id, repo_type="dataset", folder_path=str(root), allow_patterns=patterns)
+    # With hf_xet (a huggingface_hub dependency) this streams, commits a large folder in several parts, and resumes
+    # when rerun after an interruption.
+    api.upload_folder(
+        repo_id=args.repo_id,
+        repo_type="dataset",
+        folder_path=str(root),
+        allow_patterns=["build_report.json", "tasks/*.parquet", "hard/*.parquet", "volumes/*.npz"],
+        delete_patterns=["tasks/*", "hard/*", "volumes/*"],  # a stale file must not stay behind
+        commit_message="Upload lung-nodule-list data",
+    )
     commit = api.upload_file(
         path_or_fileobj=card.encode(),
         path_in_repo="README.md",

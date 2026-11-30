@@ -1,13 +1,13 @@
 # lung-nodule-list generator
 
-Builds and checks the dataset `tirandazdylan/lung-nodule-list` (not uploaded yet) from two sets of four-reader nodule reads on low-dose chest CT: [LIDC-annot-NLST501](https://www.cancerimagingarchive.net/collection/lidc-annot-nlst501/) on NLST scans (CC BY 4.0) and [LIDC-IDRI](https://www.cancerimagingarchive.net/collection/lidc-idri/) (CC BY 3.0). The CT series come from the public Imaging Data Commons bucket (`idc-open-data`, no login). Each script declares its own dependencies and resolves them as of 2026-11-01 (`exclude-newer`), so plain `uv run` works.
+Builds and checks the dataset [`tirandazdylan/lung-nodule-list`](https://huggingface.co/datasets/tirandazdylan/lung-nodule-list) from two sets of four-reader nodule reads on low-dose chest CT: [LIDC-annot-NLST501](https://www.cancerimagingarchive.net/collection/lidc-annot-nlst501/) on NLST scans (CC BY 4.0) and [LIDC-IDRI](https://www.cancerimagingarchive.net/collection/lidc-idri/) (CC BY 3.0). The CT series come from the public Imaging Data Commons bucket (`idc-open-data`, no login). Each script declares its own dependencies and resolves them as of 2026-11-01 (`exclude-newer`), so plain `uv run` works.
 
 | Script                | What it does                                                                                                                                                                                 |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `build_dataset.py`    | Plans every scan from the reads and the DICOM headers, then streams the chosen series one at a time (fetch into memory, convert, crop, keep only the `.npz`) and writes the dataset.         |
 | `validate_dataset.py` | Rebuilds every key from the sources and the stored volumes with its own code, checks every row and file, and runs the environment's scorer. `--refetch N` compares N volumes with the DICOM. |
-| `mutation_test.py`    | Plants about 20 faults in the test split; the validator must catch every one.                                                                                                                |
-| `upload_dataset.py`   | Uploads a complete build to the Hugging Face Hub (private unless `--public`).                                                                                                                |
+| `mutation_test.py`    | Plants 22 faults in the test split; the validator must catch every one.                                                                                                                |
+| `upload_dataset.py`   | Uploads a complete build to the Hugging Face Hub (private unless `--public`), resumable.                                                                                                               |
 | `detectors.py`        | The simple lung mask and the two cheap 3D blob detectors, shared by the builder, the validator and `scripts/lung-nodule-list/baselines.py`.                                                  |
 | `card.py`             | Renders the dataset card from `build_report.json`.                                                                                                                                           |
 
@@ -51,6 +51,7 @@ The 24 NLST501 series that the annotators corrected have new series UIDs, and th
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Readers                       | Exactly 4: NLST501 every series; LIDC-IDRI series with one XML read file of four reading sessions                                                                      |
 | Geometry                      | Slice spacing at most 3 mm, every gap within 0.05 mm of the median (no missing or doubled slices), square pixels, one grid, uncompressed pixels, supine axial          |
+| IV contrast                   | DICOM ContrastBolusAgent names an IV agent: dropped. Unset, NONE, H2O, oral or rectal only and `W/O ...` count as unenhanced                                           |
 | Nodule marks                  | NLST501 TL and Mass rows; LIDC nodules outlined at 3 mm or more (centre: area-weighted outline centroid; diameter: longest chord of an outline)                         |
 | Other marks (don't care only) | NLST501 NTL rows; LIDC small-nodule points and non-nodule points                                                                                                       |
 | Clusters                      | Marks of different readers link when within `max(5 mm, 0.5 x larger diameter)`; complete linkage, one mark per reader, pairs merged in order of distance               |
@@ -59,7 +60,7 @@ The 24 NLST501 series that the annotators corrected have new series UIDs, and th
 | Calcified (density)           | Mean HU of the 3 x 3 x 3 block around the brightest voxel within half the diameter of the centre above 200 HU                                                          |
 | Calcified foci                | Connected components (face connectivity) of voxels above 200 HU inside the lung mask with an equivalent sphere diameter of at least 3 mm                                |
 | Radii                         | `max(8 mm, 0.75 x diameter)` for targets and every zone (unknown diameter: 8 mm)                                                                                       |
-| Dropped scans                 | No target; more than 30 targets; the volume centre or the lung centroid alone passes                                                                                   |
+| Dropped scans                 | No target; more than 30 targets; empty lung mask; a target outside the lung crop; the volume centre, the lung centroid or a fixed point learned on other folds passes  |
 | Splits                        | By patient within each source, salted hash: 20% test, 10% validation, 70% train                                                                                        |
 | Lung mask                     | Air below -400 HU not touching a side face, components of at least 25% of the largest and 50 mL, holes filled slice by slice                                           |
 | Crop                          | Lung-mask bounding box plus 10 mm on every side, clipped to the scan                                                                                                   |
