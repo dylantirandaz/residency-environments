@@ -7,9 +7,13 @@ The reward is 1 only when every such nodule is matched one-to-one within ``max(8
 mean centre and every other point lies in a don't-care zone (another reader mark or a calcified focus); else 0.
 
 The taskset carries no tools: a coding harness plays it in a network-free sandbox that holds the volume as a file,
-with NumPy installed.
+with NumPy installed. ``PiHarness`` is exported as the default harness.
 """
+
+from verifiers.v1.harnesses.pi import PiHarness
 
 from .taskset import NoduleConfig, NoduleData, NoduleTask, NoduleTaskset, Zone
 
-__all__ = ["NoduleConfig", "NoduleData", "NoduleTask", "NoduleTaskset", "Zone"]
+# Exported so that a run naming no harness (a hosted eval, for one) plays the taskset in Pi, as the configs do, instead of
+# the framework's bare bash harness.
+__all__ = ["NoduleConfig", "NoduleData", "NoduleTask", "NoduleTaskset", "PiHarness", "Zone"]

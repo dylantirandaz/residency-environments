@@ -1,14 +1,12 @@
 # Pi, an open coding harness, runs any model, so all models get the same tools and instructions. To compare models, run
 # each here at `high` reasoning effort on the test split of the `tasks` config, five attempts each:
-#   uv run eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 24 -r 5
-# Add --env.taskset.config hard for the hard config. Until the dataset is on the Hub, add
-# --env.taskset.dataset <local build directory>.
+#   uv run vf-run @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 110 -r 5
+# Add --env.taskset.config hard for the hard config, or --env.taskset.dataset <local build directory> for a local build.
 # The prompt holds no image. An agent that renders slices to PNG and opens them adds images to its context, and Pi
 # resends every image on every turn; the provider rejects requests with more than about 24 MB of images.
 # The runtime egress policy is the same as in claude_code.toml.
 num_rollouts = 3
 max_concurrent = 8
-push = false
 
 [sampling]
 max_tokens = 64000
@@ -21,7 +19,7 @@ max_turns = 150
 
 [env.agent.harness]
 id = "pi"
-version = "0.84.1"
+version = "1.5.2"
 
 # 3D filters on a float32 copy of the volume need several GB; the default 2 GB sandbox is too small.
 [env.agent.runtime]
@@ -32,6 +30,14 @@ memory = 8.0
 rollout = 14400
 
 # Rerun an attempt in a fresh sandbox when a provider call, the sandbox or the harness fails (never on reward).
-[env.agent.retries]
+[[env.agent.retries.rules]]
+type = "ProviderError"
 max_retries = 2
-include = ["ProviderError", "SandboxError", "HarnessError"]
+
+[[env.agent.retries.rules]]
+type = "SandboxError"
+max_retries = 2
+
+[[env.agent.retries.rules]]
+type = "HarnessError"
+max_retries = 2

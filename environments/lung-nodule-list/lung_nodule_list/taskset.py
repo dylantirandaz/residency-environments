@@ -39,6 +39,8 @@ WORKSPACE_NOTE = (
     "installed. The sandbox has no network."
 )
 """Added to every prompt: what the sandbox holds, nothing about how to use it."""
+MEMORY_GB = 8.0
+"""3D filters on a float copy of a volume need several GB; the default 2 GB sandbox is too small."""
 TIMEOUT = vf.TaskTimeout(setup=15 * 60, agent=2 * 60 * 60)
 """Applies only where the agent sets no timeout of its own (by default it sets none and waits forever): a hung setup or
 agent then ends as an errored rollout instead of stalling the run."""
@@ -210,7 +212,8 @@ class NoduleTaskset(vf.Taskset[NoduleTask, NoduleConfig]):
                 idx=idx,
                 name=row["task_id"],
                 image=SANDBOX_IMAGE,
-                network_allow=[],
+                network=vf.NetworkPolicyConfig(allow=[], block=["*"]),
+                resources=vf.TaskResources(memory=MEMORY_GB),
                 timeout=TIMEOUT,
                 prompt=[message],
                 row_key=row["source_id"],

@@ -118,10 +118,10 @@ The environment gives the agent no tools. A coding harness plays each task in a 
 
 ```bash
 uv pip install -e ./environments/lung-nodule-list
-uv run --no-sync eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 1 -r 2
-uv run --no-sync eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 110 -r 5
+uv run --no-sync vf-run @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 1 -r 2
+uv run --no-sync vf-run @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 110 -r 5
 uv run scripts/lung-nodule-list/report.py outputs/<run-dir>
-uv run --no-sync validate --taskset.id lung-nodule-list --only-gold
+uv run --no-sync vf-validate --taskset.id lung-nodule-list --only-gold
 ```
 
 The configs give each attempt an 8 GB sandbox, since 3D filters on a float copy of a volume need several GB. `num_examples` in `pyproject.toml` is 110, the test split. Recorded but not rewarded: `nodules/answered`, `nodules/n_points`, `nodules/n_targets`, `nodules/n_matched`, `nodules/recall`, `nodules/n_unexplained` (points that are neither a match nor excused), `nodules/n_excused` and `nodules/too_many`. Taskset options (`--env.taskset.*`): `dataset`, `revision`, `config` (`tasks` or `hard`), `split`, `source` (`all`, `NLST501` or `LIDC-IDRI`).
@@ -134,7 +134,7 @@ The configs give each attempt an 8 GB sandbox, since 3D filters on a float copy 
 - Distances are in millimetres: voxel offsets times the spacing.
 - The answer passes when some one-to-one matching covers every target and every point outside all don't-care zones can be matched to a target. By the Mendelsohn-Dulmage theorem these two conditions together mean one matching covers both, so no search over assignments is needed.
 - A second point on the same target fails, unless it falls in a don't-care zone.
-- The stored answer scores 1 on every task and the empty answer 0 (checked by the validator and by `validate`).
+- The stored answer scores 1 on every task and the empty answer 0 (checked by the validator and by `vf-validate`).
 
 ## Limitations
 

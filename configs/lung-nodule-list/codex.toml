@@ -1,10 +1,8 @@
 # The Codex harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/lung-nodule-list/codex.toml -m <model> -n 24
-# Add --env.taskset.config hard for the hard config. Until the dataset is on the Hub, add
-# --env.taskset.dataset <local build directory>. Same sandbox and egress policy as claude_code.toml.
+#   uv run vf-run @ configs/lung-nodule-list/codex.toml -m <model> -n 110
+# Add --env.taskset.config hard for the hard config. Same sandbox and egress policy as claude_code.toml.
 num_rollouts = 3
 max_concurrent = 4
-push = false
 
 [sampling]
 max_tokens = 64000
@@ -18,7 +16,7 @@ max_turns = 150
 
 [env.agent.harness]
 id = "codex"
-version = "0.147.0"
+version = "0.170.0"
 
 [env.agent.runtime]
 type = "prime"
@@ -28,6 +26,14 @@ memory = 8.0
 rollout = 3600
 
 # Rerun an attempt in a fresh sandbox when a provider call, the sandbox or the harness fails (never on reward).
-[env.agent.retries]
+[[env.agent.retries.rules]]
+type = "ProviderError"
 max_retries = 2
-include = ["ProviderError", "SandboxError", "HarnessError"]
+
+[[env.agent.retries.rules]]
+type = "SandboxError"
+max_retries = 2
+
+[[env.agent.retries.rules]]
+type = "HarnessError"
+max_retries = 2

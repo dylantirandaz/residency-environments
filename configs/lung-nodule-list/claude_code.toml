@@ -1,14 +1,12 @@
 # The Claude Code harness. To compare models across providers, run them all in Pi (pi.toml).
-#   uv run eval @ configs/lung-nodule-list/claude_code.toml -m <model> -n 24
+#   uv run vf-run @ configs/lung-nodule-list/claude_code.toml -m <model> -n 110
 # Add --env.taskset.config hard for the hard config and --env.taskset.source NLST501 (or LIDC-IDRI) for one source.
-# Until the dataset is on the Hub, add --env.taskset.dataset <local build directory>.
 # The agent runs in a Prime sandbox built from scripts/midog-mitosis/sandbox/Dockerfile (Pillow and NumPy preinstalled),
-# with no route out but the model's. The CT volume (10 to 60 MB) is staged as ct.npz at setup; the targets and
+# with no route out but the model's. The CT volume (12 to 177 MB) is staged as ct.npz at setup; the targets and
 # don't-care zones stay in the scoring process on the host, which reads only the agent's final reply. Start with -n 3
 # before a full run.
 num_rollouts = 3
 max_concurrent = 8
-push = false
 
 # Reasoning models need room: a reply cut off inside its reasoning has no `Answer:` line and scores 0.
 [sampling]
@@ -23,7 +21,7 @@ max_turns = 150
 
 [env.agent.harness]
 id = "claude_code"
-version = "2.1.280"
+version = "2.1.327"
 
 # A float32 copy of a 500-slice volume is about 0.5 GB, and 3D filters need several; 8 GB leaves room.
 [env.agent.runtime]
@@ -34,6 +32,14 @@ memory = 8.0
 rollout = 3600
 
 # Rerun an attempt in a fresh sandbox when a provider call, the sandbox or the harness fails (never on reward).
-[env.agent.retries]
+[[env.agent.retries.rules]]
+type = "ProviderError"
 max_retries = 2
-include = ["ProviderError", "SandboxError", "HarnessError"]
+
+[[env.agent.retries.rules]]
+type = "SandboxError"
+max_retries = 2
+
+[[env.agent.retries.rules]]
+type = "HarnessError"
+max_retries = 2
