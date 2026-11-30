@@ -450,7 +450,9 @@ def core_mean(hu: np.ndarray, centre, diameter: float, spacing) -> float:
                           for c, s, n in zip(centre, spacing, hu.shape)], indexing="ij")  # fmt: skip
     near = sum(((g - c) * s) ** 2 for g, c, s in zip(grids, centre, spacing)) <= r * r
     values = hu[grids[0][near], grids[1][near], grids[2][near]]
-    return float(values.mean()) if values.size else float(hu[tuple(int(round(c)) for c in centre)])
+    if values.size:
+        return float(values.mean())
+    return float(hu[tuple(int(min(max(round(c), 0), n - 1)) for c, n in zip(centre, hu.shape))])
 
 
 def refetched_hu(work: Path, series: str, offset, shape) -> np.ndarray:
