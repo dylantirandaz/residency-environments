@@ -20,5 +20,5 @@ build-backend = "hatchling.build"
 packages = ["lung_nodule_list"]
 
 [tool.verifiers.eval]
-num_examples = 24
+num_examples = 110
 rollouts_per_example = 5

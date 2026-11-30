@@ -65,7 +65,7 @@ class NoduleData(vf.TaskData):
     dataset: str
     revision: str | None
     volume_file: str
-    """Path of the task's ``.npz`` inside the dataset (``volumes/<task_id>.npz``). The volumes are 10 to 60 MB, so they
+    """Path of the task's ``.npz`` inside the dataset (``volumes/<task_id>.npz``). The volumes are 12 to 177 MB, so they
     are fetched at setup instead of being copied into every trace record with the task data."""
     volume_sha256: str
     shape: tuple[int, int, int]

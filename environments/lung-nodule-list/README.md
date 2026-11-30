@@ -14,7 +14,7 @@ Why calcified nodules are optional: an earlier 8-case pilot of this task shape o
 
 ## Data
 
-The dataset `tirandazdylan/lung-nodule-list` is not on the Hugging Face Hub yet, so `DATASET_REVISION` in [`taskset.py`](lung_nodule_list/taskset.py) is `None`. Build it with [`generators/lung-nodule-list`](../../generators/lung-nodule-list) and pass the build directory with `--env.taskset.dataset <work-dir>/dataset`. The volumes are stored as `volumes/<task_id>.npz` beside the parquet tables, and the taskset fetches the one a task needs at setup (from the local build or with `hf_hub_download`), checking its SHA-256. They are 10 to 60 MB each, too big to copy into every trace record.
+The dataset is [`tirandazdylan/lung-nodule-list`](https://huggingface.co/datasets/tirandazdylan/lung-nodule-list) on the Hugging Face Hub (public), pinned in [`taskset.py`](lung_nodule_list/taskset.py) by `DATASET_REVISION = "__REVISION__"`. [`generators/lung-nodule-list`](../../generators/lung-nodule-list) builds it from the sources; pass a local build with `--env.taskset.dataset <work-dir>/dataset`. The volumes are stored as `volumes/<task_id>.npz` beside the parquet tables, and the taskset fetches the one a task needs at setup (from the local build or with `hf_hub_download`), checking its SHA-256. They are 12 to 177 MB each (45 MB on average, 25 GB in all), too big to copy into every trace record.
 
 Two sources, one task shape:
 
@@ -23,47 +23,63 @@ Two sources, one task shape:
 | NLST501   | NLST low-dose screening CT, from the Imaging Data Commons  | 4 of 20 board-certified radiologists per scan, independent, blinded to clinical data, no unblinded phase | CC BY 4.0 |
 | LIDC-IDRI | LIDC-IDRI CT (screening and diagnostic), from the IDC      | 4 thoracic radiologists per scan, blinded reads followed by an unblinded review of the others' marks     | CC BY 3.0 |
 
-### Planned counts (all rules that need no pixels)
+### Tasks
 
-The plan reads every series header (spacing from the DICOM, not the tables). These are exact counts before the rules that need the volume: the density rule, the contrast check and the blind-guess check.
+| Source    | Split      | Tasks | Targets | In `hard` |
+| --------- | ---------- | ----: | ------: | --------: |
+| NLST501   | train      |   205 |     390 |       169 |
+| NLST501   | validation |    30 |      50 |        22 |
+| NLST501   | test       |    60 |     122 |        47 |
+| LIDC-IDRI | train      |   185 |     273 |       125 |
+| LIDC-IDRI | validation |    27 |      37 |        20 |
+| LIDC-IDRI | test       |    50 |      68 |        33 |
+| all       | train      |   390 |     663 |       294 |
+| all       | validation |    57 |      87 |        42 |
+| all       | test       |   110 |     190 |        80 |
+| all       | all        |   557 |     940 |       416 |
 
-| Source    | Split      | Scans | Patients | Candidate targets |
-| --------- | ---------- | ----: | -------: | ----------------: |
-| NLST501   | train      |   214 |      214 |               416 |
-| NLST501   | validation |    31 |       31 |                51 |
-| NLST501   | test       |    61 |       61 |               131 |
-| LIDC-IDRI | train      |   337 |      334 |               521 |
-| LIDC-IDRI | validation |    49 |       48 |                68 |
-| LIDC-IDRI | test       |    96 |       96 |               144 |
-| all       | all        |   788 |      784 |             1,331 |
+### How the scans were chosen
 
-| Step                                                                     | NLST501 | LIDC-IDRI |
-| ------------------------------------------------------------------------ | ------: | --------: |
+The plan reads every series header (spacing from the DICOM, not the tables) and applies every rule that needs no pixels. The build then fetches each planned scan and applies the rules that need the volume.
+
+| Step                                                                      | NLST501 | LIDC-IDRI |
+| ------------------------------------------------------------------------- | ------: | --------: |
 | Series with reads                                                         |     501 |     1,018 |
 | Dropped: more than one XML read file, or not exactly 4 reading sessions   |       0 |         9 |
 | Dropped: not 4 readers in the table                                       |       2 |         0 |
 | Dropped: NLST501 filled a gap by copying slices                           |       2 |         0 |
+| Dropped: IV contrast named in the DICOM header                            |       0 |       289 |
 | Dropped: prone (DICOM patient position)                                   |       0 |        14 |
 | Dropped: missing, doubled or irregular slices                             |       5 |         9 |
 | Dropped: slice spacing over 3 mm                                          |       0 |         3 |
-| Dropped: a read names a slice the series does not have                    |       0 |         3 |
-| Clusters of reader marks                                                  |   5,516 |     2,595 |
-| Clusters all 4 readers marked                                             |     734 |       872 |
-| of which outside 4-30 mm                                                  |      10 |        26 |
-| of which 4-30 mm but rated calcified by a majority of the raters          |     126 |       113 |
-| Candidate targets                                                         |     598 |       733 |
-| Dropped: no candidate target                                              |     186 |       498 |
-| Scans planned                                                             |     306 |       482 |
+| Dropped: a read names a slice the series does not have                    |       0 |         2 |
+| Dropped: no candidate target                                              |     186 |       385 |
+| Scans planned                                                             |     306 |       307 |
+| Dropped at build: every candidate calcified by the density rule           |       8 |        35 |
+| Dropped at build: empty lung mask                                         |       3 |         7 |
+| Dropped at build: a target outside the lung crop                          |       0 |         3 |
+| Dropped at build: a blind guess or a fixed point passes                   |       0 |         0 |
+| Tasks                                                                     |     295 |       262 |
 
-### Pilot build (test split only)
+Clusters of reader marks: 5,516 for NLST501 and 1,800 for LIDC-IDRI. All 4 readers marked 734 and 545 of them; 10 and 9 of those lie outside 4 to 30 mm, and 126 and 83 are in range but rated calcified by a majority of the raters. That leaves 598 and 453 candidate targets in the planned scans, and 562 and 378 targets in the tasks.
 
-A pilot of 25 test-split scans kept 21, with 35 targets: one was dropped for having no lung mask and three by the fixed-point guard. Volumes run 21 to 164 MB, 65 MB on average, so the full build of 788 scans comes to about 51 GB. The validator passes on it and the mutation test catches 21 of 21 planted faults.
+A target outside the lung crop means the lung mask found only part of the lung, so the crop cut the nodule off and the task could not be solved. The fixed-point guard (a best single point learned on the other 4 patient folds) and the two blind guesses dropped no scan.
 
-| Source    | Scans | Solved by the LoG detector | In `hard` |
-| --------- | ----: | -------------------------: | --------: |
-| NLST501   |    11 |                          1 |        10 |
-| LIDC-IDRI |    10 |                          3 |         7 |
-| all       |    21 |                          4 |        17 |
+### Baselines
+
+Pass rates of fixed policies on all 557 tasks, scored with the environment's scorer ([`scripts/lung-nodule-list/baselines.py`](../../scripts/lung-nodule-list/baselines.py)):
+
+| Policy                                                         |   All | NLST501 | LIDC-IDRI |
+| -------------------------------------------------------------- | ----: | ------: | --------: |
+| Empty answer, volume centre, lung-mask centroid                |    0% |      0% |        0% |
+| Best fixed point, learned leaving one patient out              |    0% |      0% |        0% |
+| LoG detector, first candidate only (the best single k)         |  4.8% |    3.1% |      6.9% |
+| Hessian dot filter, first candidate only (the best single k)   | 16.0% |   12.2% |     20.2% |
+| LoG detector, some k in 1, 2, 3, 5, 8                          |  6.1% |    3.1% |      9.5% |
+| Hessian dot filter, some k in 1, 2, 3, 5, 8                    | 24.2% |   19.3% |     29.8% |
+| Either detector, some k (the tasks `hard` leaves out)          | 25.3% |   19.3% |     32.1% |
+
+Every policy scores 0% on `hard` by construction. The "some k" rows let the policy pick k per task after seeing the key, so they bound what a cheap detector can do. The full build passes `validate_dataset.py` (with 3 series refetched and compared voxel for voxel) and the mutation test catches __MUTATIONS__ planted faults.
 
 ## Gold defensibility
 
@@ -81,7 +97,7 @@ Each row stores `source_name` and `gold_protocol`, and `--env.taskset.source NLS
 Things a reviewer should know:
 
 - **Calcification.** NLST501 readers rated calcification only for their 6 most suspicious lesions; 3,170 TL and Mass rows are unrated, and the vote counts only the readers who rated. The density rule backs this up from the pixels (see below). A nodule that is calcified but not dense enough for the rule and that most raters called non-calcified stays a target.
-- **Contrast-enhanced scans are left out.** Enhanced vessels pass a 200 HU rule, so the builder drops a scan when the 99.9th percentile of HU inside its lung mask exceeds 150 HU. This affects LIDC-IDRI only; NLST is unenhanced screening CT.
+- **Scans with IV contrast are left out.** Enhanced vessels pass a 200 HU rule, so the plan drops a series whose DICOM `ContrastBolusAgent` names an intravenous agent. An unset field, `NONE`, `H2O`, oral or rectal contrast only, and any `W/O ...` value count as unenhanced. This drops 289 LIDC-IDRI series and no NLST series. Each row also records `lung_hu_p999`, the 99.9th percentile of HU inside the lung mask, but no rule uses it: 53 of the 295 unenhanced NLST501 tasks exceed 150 HU.
 - **No model was used** to choose, label or filter anything.
 
 ## Rules in detail
@@ -102,14 +118,13 @@ The environment gives the agent no tools. A coding harness plays each task in a 
 
 ```bash
 uv pip install -e ./environments/lung-nodule-list
-# until the dataset is on the Hub, add --env.taskset.dataset <build dir> to each eval
 uv run --no-sync eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 1 -r 2
-uv run --no-sync eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 24 -r 5
+uv run --no-sync eval @ configs/lung-nodule-list/pi.toml -m <model> --sampling.reasoning-effort high -n 110 -r 5
 uv run scripts/lung-nodule-list/report.py outputs/<run-dir>
 uv run --no-sync validate --taskset.id lung-nodule-list --only-gold
 ```
 
-The configs give each attempt an 8 GB sandbox, since 3D filters on a float copy of a volume need several GB. `num_examples` in `pyproject.toml` is 24; set it to the test split size after a full build. Recorded but not rewarded: `nodules/answered`, `nodules/n_points`, `nodules/n_targets`, `nodules/n_matched`, `nodules/recall`, `nodules/n_unexplained` (points that are neither a match nor excused), `nodules/n_excused` and `nodules/too_many`. Taskset options (`--env.taskset.*`): `dataset`, `revision`, `config` (`tasks` or `hard`), `split`, `source` (`all`, `NLST501` or `LIDC-IDRI`).
+The configs give each attempt an 8 GB sandbox, since 3D filters on a float copy of a volume need several GB. `num_examples` in `pyproject.toml` is 110, the test split. Recorded but not rewarded: `nodules/answered`, `nodules/n_points`, `nodules/n_targets`, `nodules/n_matched`, `nodules/recall`, `nodules/n_unexplained` (points that are neither a match nor excused), `nodules/n_excused` and `nodules/too_many`. Taskset options (`--env.taskset.*`): `dataset`, `revision`, `config` (`tasks` or `hard`), `split`, `source` (`all`, `NLST501` or `LIDC-IDRI`).
 
 ## Scoring
 
