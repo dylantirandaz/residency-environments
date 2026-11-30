@@ -128,9 +128,11 @@ def headers_of(work: Path, series: str) -> list[dict] | None:
     return json.loads(gzip.decompress(path.read_bytes())) if path.exists() else None
 
 
-def contrast_agent(work: Path, series: str) -> str:
-    """The cached DICOM ContrastBolusAgent of the series' first instance; a series that names one is excluded."""
-    return json.loads((work / "headers" / f"{series}.contrast.json").read_text())["agent"]
+def enhanced(work: Path, series: str) -> bool:
+    """Whether the cached DICOM ContrastBolusAgent of the series' first instance names an intravenous agent (then the
+    series is excluded). Unset, ``W/O ...``, NONE, H2O and oral or rectal only count as unenhanced."""
+    agent = json.loads((work / "headers" / f"{series}.contrast.json").read_text())["agent"].strip().upper()
+    return agent != "" and not agent.startswith("W/O") and agent not in {"NONE", "H2O", "ORAL", "ORAL/RECTAL"}
 
 
 def volume_geometry(headers: list[dict], series: str) -> dict | None:
@@ -514,7 +516,7 @@ def main() -> int:
     eligible = {}
     for source_id, (source, patient, series, raw) in sorted(scans.items()):
         geo = volume_geometry(headers_of(work, series), series) if series in idc else None
-        if geo is not None and contrast_agent(work, series):
+        if geo is not None and enhanced(work, series):
             geo = None
         if geo is None:
             continue

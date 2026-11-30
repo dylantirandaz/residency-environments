@@ -121,6 +121,8 @@ MAX_POINTS = 30
 LIDC_CALCIFICATION_ABSENT = 6
 NLST_CALCIFICATION_ABSENT = "Absent"
 UNCOMPRESSED = {"1.2.840.10008.1.2", "1.2.840.10008.1.2.1"}
+NO_IV_CONTRAST = ("NONE", "H2O", "ORAL", "ORAL/RECTAL")
+"""ContrastBolusAgent values that name no intravenous agent; like an unset field and any ``W/O`` value, they are kept."""
 VOLUME_FILE = "ct.npz"
 BLIND_POLICIES = ("volume_centre", "lung_centroid")
 FOLDS = 5
@@ -319,6 +321,12 @@ def series_contrast(work: Path, series: str, headers: list[dict]) -> str:
     agent = str(ds.get("ContrastBolusAgent", "") or "").strip()
     path.write_text(json.dumps({"key": key, "agent": agent}) + "\n")
     return agent
+
+
+def iv_contrast(agent: str) -> bool:
+    """Whether a ContrastBolusAgent value means intravenous contrast: set, not ``W/O ...`` and not a no-IV value."""
+    value = agent.strip().upper()
+    return bool(value) and not value.startswith("W/O") and value not in NO_IV_CONTRAST
 
 
 @dataclass
@@ -1188,7 +1196,7 @@ def make_plan(work: Path, counts: Counter) -> tuple[dict, list[Plan], dict[str, 
 
         for n, (scan, (headers, agent)) in enumerate(zip(todo, outer.map(headers_of, todo))):
             geo, reason = geometry(headers, scan.series)
-            if geo is not None and agent:
+            if geo is not None and iv_contrast(agent):
                 geo, reason = None, "contrast_agent_in_dicom"
             if n % 100 == 0:
                 print(f"headers {n}/{len(todo)}", flush=True)

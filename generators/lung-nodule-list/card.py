@@ -61,7 +61,7 @@ REASONS = {
     "mark_outside_volume": "a mark outside the volume",
     "no_target": "no cluster of 4 readers, 4-30 mm, not rated calcified by a majority",
     "no_target_after_density_rule": "every candidate target calcified by the density rule",
-    "contrast_agent_in_dicom": "contrast-enhanced (DICOM ContrastBolusAgent set)",
+    "contrast_agent_in_dicom": "IV contrast (DICOM ContrastBolusAgent names an IV agent)",
     "fixed_point": "a fixed point learned on other patients (5 folds) alone passes",
     "guessable": "the volume centre or the lung centroid alone passes",
     "more_than_30_targets": "more than 30 targets",
